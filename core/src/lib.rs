@@ -57,13 +57,6 @@ impl TxKind {
             _ => TxKind::Deposit,
         }
     }
-
-    fn signed(self, amount: i64) -> i64 {
-        match self {
-            TxKind::Deposit => amount,
-            TxKind::Withdrawal => -amount,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -231,11 +224,6 @@ impl Store {
                 params![key, encoded],
             )
             .map_err(db_err)?;
-        Ok(())
-    }
-
-    fn clear_meta(&self) -> Result<()> {
-        self.conn.execute("DELETE FROM meta", []).map_err(db_err)?;
         Ok(())
     }
 
