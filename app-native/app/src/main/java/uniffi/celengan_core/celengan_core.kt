@@ -767,6 +767,8 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -817,6 +819,8 @@ fun uniffi_celengan_core_checksum_method_celengancore_sign_out(
 fun uniffi_celengan_core_checksum_method_celengancore_sign_up(
 ): Short
 fun uniffi_celengan_core_checksum_method_celengancore_sync(
+): Short
+fun uniffi_celengan_core_checksum_method_celengancore_sync_inner(
 ): Short
 fun uniffi_celengan_core_checksum_method_celengancore_transactions(
 ): Short
@@ -918,6 +922,8 @@ fun uniffi_celengan_core_fn_method_celengancore_sign_out(`ptr`: Pointer,
 fun uniffi_celengan_core_fn_method_celengancore_sign_up(`ptr`: Pointer,`email`: RustBuffer.ByValue,`password`: RustBuffer.ByValue,`name`: RustBuffer.ByValue,
 ): Long
 fun uniffi_celengan_core_fn_method_celengancore_sync(`ptr`: Pointer,
+): Long
+fun uniffi_celengan_core_fn_method_celengancore_sync_inner(`ptr`: Pointer,`token`: RustBuffer.ByValue,
 ): Long
 fun uniffi_celengan_core_fn_method_celengancore_transactions(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
@@ -1105,6 +1111,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_celengan_core_checksum_method_celengancore_sync() != 49065.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_celengan_core_checksum_method_celengancore_sync_inner() != 20007.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_celengan_core_checksum_method_celengancore_transactions() != 41327.toShort()) {
@@ -1587,6 +1596,8 @@ public interface CelenganCoreInterface {
     
     suspend fun `sync`(): SyncReport
     
+    suspend fun `syncInner`(`token`: kotlin.String): SyncReport
+    
     fun `transactions`(): List<Tx>
     
     fun `updateBank`(`id`: kotlin.String, `name`: kotlin.String, `targetAmount`: kotlin.Long, `initialBalance`: kotlin.Long, `currency`: kotlin.String, `planAmount`: kotlin.Long, `planFrequency`: PlanKind): Bank
@@ -1942,6 +1953,27 @@ open class CelenganCore: Disposable, AutoCloseable, CelenganCoreInterface
             UniffiLib.INSTANCE.uniffi_celengan_core_fn_method_celengancore_sync(
                 thisPtr,
                 
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_celengan_core_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_celengan_core_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_celengan_core_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterTypeSyncReport.lift(it) },
+        // Error FFI converter
+        CoreException.ErrorHandler,
+    )
+    }
+
+    
+    @Throws(CoreException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `syncInner`(`token`: kotlin.String) : SyncReport {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_celengan_core_fn_method_celengancore_sync_inner(
+                thisPtr,
+                FfiConverterString.lower(`token`),
             )
         },
         { future, callback, continuation -> UniffiLib.INSTANCE.ffi_celengan_core_rust_future_poll_rust_buffer(future, callback, continuation) },
@@ -2326,6 +2358,8 @@ sealed class CoreException(message: String): kotlin.Exception(message) {
         
         class NotSignedIn(message: String) : CoreException(message)
         
+        class Unauthorized(message: String) : CoreException(message)
+        
         class Server(message: String) : CoreException(message)
         
         class InvalidInput(message: String) : CoreException(message)
@@ -2346,8 +2380,9 @@ public object FfiConverterTypeCoreError : FfiConverterRustBuffer<CoreException> 
             1 -> CoreException.Database(FfiConverterString.read(buf))
             2 -> CoreException.Network(FfiConverterString.read(buf))
             3 -> CoreException.NotSignedIn(FfiConverterString.read(buf))
-            4 -> CoreException.Server(FfiConverterString.read(buf))
-            5 -> CoreException.InvalidInput(FfiConverterString.read(buf))
+            4 -> CoreException.Unauthorized(FfiConverterString.read(buf))
+            5 -> CoreException.Server(FfiConverterString.read(buf))
+            6 -> CoreException.InvalidInput(FfiConverterString.read(buf))
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
         }
         
@@ -2371,12 +2406,16 @@ public object FfiConverterTypeCoreError : FfiConverterRustBuffer<CoreException> 
                 buf.putInt(3)
                 Unit
             }
-            is CoreException.Server -> {
+            is CoreException.Unauthorized -> {
                 buf.putInt(4)
                 Unit
             }
-            is CoreException.InvalidInput -> {
+            is CoreException.Server -> {
                 buf.putInt(5)
+                Unit
+            }
+            is CoreException.InvalidInput -> {
+                buf.putInt(6)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }

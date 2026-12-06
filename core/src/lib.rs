@@ -25,6 +25,8 @@ pub enum CoreError {
     Network { message: String },
     #[error("not signed in")]
     NotSignedIn,
+    #[error("session expired, please sign in again")]
+    Unauthorized,
     #[error("server said: {message}")]
     Server { message: String },
     #[error("invalid input: {message}")]
@@ -893,7 +895,7 @@ impl CelenganCore {
         let response = self
             .http
             .post(format!("{}/api/v1/storage/receipts", self.functions_url))
-            .bearer_auth(&token)
+            .bearer_auth(token)
             .multipart(form)
             .send()
             .await
@@ -938,7 +940,7 @@ impl CelenganCore {
             .http
             .get(format!("{}/api/v1/storage/presign", self.functions_url))
             .query(&[("key", key)])
-            .bearer_auth(&token)
+            .bearer_auth(token)
             .send()
             .await
             .map_err(|err| CoreError::Network {
@@ -1069,20 +1071,19 @@ impl CelenganCore {
     }
 
     pub async fn sync(&self) -> Result<SyncReport> {
-        let session = {
-            let guard = self.session.lock().unwrap();
-            guard
-                .as_ref()
-                .map(|s| (s.email.clone(), s.token.clone()))
-                .ok_or(CoreError::NotSignedIn)?
-        };
-        let _ = session;
+        let token = self.token()?;
+        match self.sync_inner(&token).await {
+            Err(CoreError::Unauthorized) => {
+                // Neon sessions expire; refresh from the cookie jar (or dev-login) and retry once.
+                let fresh = self.refresh_session_token().await?;
+                self.sync_inner(&fresh).await
+            }
+            other => other,
+        }
+    }
 
+    async fn sync_inner(&self, token: &str) -> Result<SyncReport> {
         let api = self.api_url();
-        let token = {
-            let guard = self.session.lock().unwrap();
-            guard.as_ref().map(|s| s.token.clone()).unwrap()
-        };
 
         // Push local outbox first, then pull everything newer than the last cursor.
         let (banks_payload, txs_payload, outbox_ids) = {
@@ -1109,7 +1110,7 @@ impl CelenganCore {
             let response = self
                 .http
                 .post(format!("{api}/api/v1/sync/push"))
-                .bearer_auth(&token)
+                .bearer_auth(token)
                 .json(&json!({ "piggy_banks": banks_payload, "transactions": txs_payload }))
                 .send()
                 .await
@@ -1119,9 +1120,7 @@ impl CelenganCore {
 
             let status = response.status();
             if status == reqwest::StatusCode::UNAUTHORIZED {
-                return Err(CoreError::Server {
-                    message: "Sesi kedaluwarsa, silakan masuk ulang".to_string(),
-                });
+                return Err(CoreError::Unauthorized);
             }
             if !status.is_success() {
                 let body = response.text().await.unwrap_or_default();
@@ -1171,7 +1170,7 @@ impl CelenganCore {
                 .http
                 .get(format!("{api}/api/v1/sync/pull"))
                 .query(&[("since_seq", cursor.to_string())])
-                .bearer_auth(&token)
+                .bearer_auth(token)
                 .send()
                 .await
                 .map_err(|err| CoreError::Network {
@@ -1180,8 +1179,12 @@ impl CelenganCore {
 
             if !response.status().is_success() {
                 let status = response.status();
-                return Err(CoreError::Server {
-                    message: format!("pull gagal ({status})"),
+                return Err(if status == reqwest::StatusCode::UNAUTHORIZED {
+                    CoreError::Unauthorized
+                } else {
+                    CoreError::Server {
+                        message: format!("pull gagal ({status})"),
+                    }
                 });
             }
 
@@ -1257,6 +1260,35 @@ impl CelenganCore {
 
     fn image_path(&self, key: &str) -> String {
         format!("{}/{}", self.images_dir, key.replace('/', "_"))
+    }
+
+    async fn refresh_session_token(&self) -> Result<String> {
+        let email = {
+            let guard = self.session.lock().unwrap();
+            guard.as_ref().map(|s| s.email.clone())
+        }
+        .ok_or(CoreError::NotSignedIn)?;
+
+        let auth_base = self.auth_url.trim_end_matches('/').to_string();
+        let token = if auth_base.is_empty() {
+            None
+        } else {
+            self.fetch_auth_jwt(&auth_base).await
+        };
+        let token = match token {
+            Some(token) => token,
+            None => self.dev_token(&email).await?,
+        };
+
+        {
+            let store = self.store.lock().unwrap();
+            store.set_meta("auth_jwt", &token)?;
+        }
+        *self.session.lock().unwrap() = Some(Session {
+            email,
+            token: token.clone(),
+        });
+        Ok(token)
     }
 
     async fn fetch_auth_jwt(&self, auth_base: &str) -> Option<String> {
