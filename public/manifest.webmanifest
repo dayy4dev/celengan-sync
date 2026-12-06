@@ -1,0 +1,9 @@
+{
+  "name": "Celengan Sync",
+  "short_name": "Celengan",
+  "description": "Aplikasi celengan digital dengan sinkronisasi cloud dan mode offline.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#FAF7F2",
+  "theme_color": "#14532D"
+}

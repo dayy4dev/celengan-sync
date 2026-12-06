@@ -1,0 +1,11 @@
+target/
+.env
+.env.local
+.env*.local
+*.db
+*.sqlite
+node_modules/
+dist/
+android/
+.neon
+.env.local
