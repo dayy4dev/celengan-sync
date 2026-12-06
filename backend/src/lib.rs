@@ -36,10 +36,19 @@ fn build_cors(cors_origin: &str) -> CorsLayer {
     let base = CorsLayer::new().allow_methods(methods).allow_headers(Any);
 
     if cors_origin.trim() == "*" {
+        return base.allow_origin(Any);
+    }
+
+    let origins: Vec<HeaderValue> = cors_origin
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| HeaderValue::from_str(s).ok())
+        .collect();
+
+    if origins.is_empty() {
         base.allow_origin(Any)
-    } else if let Ok(origin) = HeaderValue::from_str(cors_origin.trim()) {
-        base.allow_origin(origin)
     } else {
-        base.allow_origin(Any)
+        base.allow_origin(origins)
     }
 }

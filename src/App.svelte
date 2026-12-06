@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { Capacitor } from "@capacitor/core";
+  import { Network } from "@capacitor/network";
   import {
     ArrowLeft,
     LogOut,
@@ -34,9 +36,11 @@
     fetchSealedLiveQuery,
     getAuthBearerToken,
     getReceiptPresignedUrl,
+    getRustApiUrl,
     pullUpdates,
     pushMutations,
     realtimeClient,
+    setRustApiUrl,
     uploadReceiptFile,
   } from "./lib/neonClient";
   import type {
@@ -64,6 +68,7 @@
   let activeView = $state<"list" | "detail">("list");
 
   let showSettingsDrawer = $state(false);
+  let rustUrlInput = $state(getRustApiUrl());
   let dangerConfirm = $state<DangerConfirmState | null>(null);
   let dangerBusy = $state(false);
 
@@ -356,7 +361,7 @@
     const token = await getAuthBearerToken();
     if (!token) return;
 
-    const rustBase = import.meta.env.VITE_RUST_API_URL ?? "";
+    const rustBase = getRustApiUrl();
     const sseUrl = `${rustBase}/api/v1/sync/events?token=${encodeURIComponent(token)}`;
     eventSource = new EventSource(sseUrl);
     eventSource.addEventListener("sync_update", () => {
@@ -438,6 +443,24 @@
     window.addEventListener("offline", handleOffline);
     window.addEventListener("keydown", handleKeydown);
 
+    let removeNetworkListener: (() => void) | null = null;
+    if (Capacitor.isNativePlatform()) {
+      Network.getStatus()
+        .then((status) => {
+          online = status.connected;
+          if (!online) syncState = "offline";
+        })
+        .catch(() => {});
+      Network.addListener("networkStatusChange", (status) => {
+        if (status.connected) handleOnline();
+        else handleOffline();
+      })
+        .then((handle) => {
+          removeNetworkListener = () => handle.remove();
+        })
+        .catch(() => {});
+    }
+
     (async () => {
       await refreshFromLocal();
       await restoreSession();
@@ -454,6 +477,7 @@
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
       window.removeEventListener("keydown", handleKeydown);
+      removeNetworkListener?.();
       stopLiveStreams();
     };
   });
@@ -1625,6 +1649,34 @@
                 : 'border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] text-[var(--btn-outline-text)]'}"
             >
               Compact
+            </button>
+          </div>
+        </div>
+
+        <div class="space-y-2">
+          <label for="drawer-server-url" class="block text-xs font-medium text-[var(--text-smoke)]">
+            URL Server Sync (opsional untuk APK/LAN)
+          </label>
+          <div class="flex gap-2">
+            <input
+              id="drawer-server-url"
+              type="url"
+              bind:value={rustUrlInput}
+              placeholder="http://127.0.0.1:8080"
+              class="min-h-[44px] flex-1 rounded-lg border border-[var(--surface-plate)] bg-[var(--surface-canvas)] px-3 py-2 text-xs text-[var(--text-ink)]"
+            />
+            <button
+              type="button"
+              onclick={() => {
+                setRustApiUrl(rustUrlInput);
+                if (userEmail && online) {
+                  syncNow();
+                  startLiveStreams();
+                }
+              }}
+              class="min-h-[44px] rounded-full border border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] px-4 text-xs font-medium text-[var(--btn-outline-text)]"
+            >
+              Simpan
             </button>
           </div>
         </div>

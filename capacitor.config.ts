@@ -1,8 +1,21 @@
-const config = {
+import type { CapacitorConfig } from "@capacitor/cli";
+
+const config: CapacitorConfig = {
   appId: "id.celengansync.app",
   appName: "Celengan Sync",
   webDir: "dist",
-  bundledWebRuntime: false,
+  server: {
+    androidScheme: "http",
+    cleartext: true,
+  },
+  plugins: {
+    CapacitorSQLite: {
+      androidIsEncryption: false,
+      androidBiometric: {
+        biometricAuth: false,
+      },
+    },
+  },
 };
 
 export default config;

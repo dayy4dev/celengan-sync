@@ -4,8 +4,28 @@ import type { OutboxMutation, SyncPullResponse, SyncPushResponse } from "./types
 
 const neonAuthUrl = import.meta.env.VITE_NEON_AUTH_URL ?? "";
 const neonRealtimeUrl = import.meta.env.VITE_NEON_REALTIME_URL ?? "";
-const rustApiBase = import.meta.env.VITE_RUST_API_URL ?? "";
+const defaultRustApiBase = import.meta.env.VITE_RUST_API_URL ?? "";
 const neonFunctionBase = import.meta.env.VITE_NEON_FUNCTION_URL ?? "";
+
+export function getRustApiUrl(): string {
+  if (typeof localStorage !== "undefined") {
+    const custom = localStorage.getItem("celengan_rust_api_url");
+    if (custom && custom.trim().length > 0) {
+      return custom.trim().replace(/\/+$/, "");
+    }
+  }
+  return defaultRustApiBase.replace(/\/+$/, "");
+}
+
+export function setRustApiUrl(url: string): void {
+  if (typeof localStorage === "undefined") return;
+  const trimmed = url.trim().replace(/\/+$/, "");
+  if (trimmed) {
+    localStorage.setItem("celengan_rust_api_url", trimmed);
+  } else {
+    localStorage.removeItem("celengan_rust_api_url");
+  }
+}
 
 export const authClient = neonAuthUrl ? createAuthClient(neonAuthUrl) : null;
 
@@ -31,7 +51,7 @@ export async function devLogin(email: string): Promise<{
   user_id: string;
   email: string;
 }> {
-  const res = await fetch(`${rustApiBase}/api/v1/auth/dev-login`, {
+  const res = await fetch(`${getRustApiUrl()}/api/v1/auth/dev-login`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ email }),
@@ -56,7 +76,7 @@ export async function pushMutations(
     .filter((m) => m.entity === "transaction")
     .map((m) => m.payload);
 
-  const res = await fetch(`${rustApiBase}/api/v1/sync/push`, {
+  const res = await fetch(`${getRustApiUrl()}/api/v1/sync/push`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -77,7 +97,7 @@ export async function pullUpdates(
   sinceSeq: number,
 ): Promise<SyncPullResponse> {
   const res = await fetch(
-    `${rustApiBase}/api/v1/sync/pull?since_seq=${encodeURIComponent(String(sinceSeq))}`,
+    `${getRustApiUrl()}/api/v1/sync/pull?since_seq=${encodeURIComponent(String(sinceSeq))}`,
     {
       headers: { Authorization: `Bearer ${token}` },
     },
