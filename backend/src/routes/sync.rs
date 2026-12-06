@@ -31,6 +31,7 @@ struct PiggyBankRow {
     name: String,
     target_amount: i64,
     initial_balance: i64,
+    currency: String,
     plan_amount: i64,
     plan_frequency: String,
     cover_image_key: Option<String>,
@@ -51,6 +52,7 @@ impl TryFrom<PiggyBankRow> for PiggyBankDto {
             name: r.name,
             target_amount: r.target_amount,
             initial_balance: r.initial_balance,
+            currency: r.currency,
             plan_amount: r.plan_amount,
             plan_frequency,
             cover_image_key: r.cover_image_key,
@@ -198,7 +200,7 @@ pub async fn pull(
     let fetch_limit = limit + 1;
 
     let mut bank_rows: Vec<PiggyBankRow> = sqlx::query_as(
-        "SELECT id, name, target_amount, initial_balance, plan_amount, plan_frequency, cover_image_key, updated_at, deleted_at, server_seq
+        "SELECT id, name, target_amount, initial_balance, currency, plan_amount, plan_frequency, cover_image_key, updated_at, deleted_at, server_seq
          FROM piggy_banks
          WHERE user_id = $1 AND server_seq > $2
          ORDER BY server_seq ASC
@@ -337,6 +339,7 @@ async fn apply_piggy_bank_mutation(
     }
 
     let trimmed_name = m.name.trim();
+    let normalized_currency = m.currency.trim().to_ascii_uppercase();
     let clean_cover_key = m
         .cover_image_key
         .as_deref()
@@ -362,17 +365,19 @@ async fn apply_piggy_bank_mutation(
                      SET name = $1,
                          target_amount = $2,
                          initial_balance = $3,
-                         plan_amount = $4,
-                         plan_frequency = $5,
-                         cover_image_key = $6,
-                         updated_at = $7,
-                         deleted_at = $8,
+                         currency = $4,
+                         plan_amount = $5,
+                         plan_frequency = $6,
+                         cover_image_key = $7,
+                         updated_at = $8,
+                         deleted_at = $9,
                          server_seq = nextval('sync_seq')
-                     WHERE id = $9 AND user_id = $10",
+                     WHERE id = $10 AND user_id = $11",
                 )
                 .bind(trimmed_name)
                 .bind(m.target_amount)
                 .bind(m.initial_balance)
+                .bind(&normalized_currency)
                 .bind(m.plan_amount)
                 .bind(m.plan_frequency.as_str())
                 .bind(clean_cover_key)
@@ -405,14 +410,15 @@ async fn apply_piggy_bank_mutation(
 
             sqlx::query(
                 "INSERT INTO piggy_banks
-                    (id, user_id, name, target_amount, initial_balance, plan_amount, plan_frequency, cover_image_key, updated_at, deleted_at, server_seq)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, nextval('sync_seq'))",
+                    (id, user_id, name, target_amount, initial_balance, currency, plan_amount, plan_frequency, cover_image_key, updated_at, deleted_at, server_seq)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, nextval('sync_seq'))",
             )
             .bind(m.id)
             .bind(user_id)
             .bind(trimmed_name)
             .bind(m.target_amount)
             .bind(m.initial_balance)
+            .bind(&normalized_currency)
             .bind(m.plan_amount)
             .bind(m.plan_frequency.as_str())
             .bind(clean_cover_key)

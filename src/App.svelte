@@ -1,6 +1,14 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import {
+    CURRENCIES,
+    formatMoney,
+    formatNumericInput,
+    getCurrencyMeta,
+    getProgressStyle,
+    parseNumericInput,
+  } from "./lib/formatters";
+  import {
     applyPulledRecords,
     clearAllLocalData,
     clearOutboxIds,
@@ -34,6 +42,8 @@
   let online = $state(typeof navigator !== "undefined" ? navigator.onLine : true);
   let lastSyncedSeq = $state(0);
   let theme = $state<"light" | "dark">("light");
+  let cardLayout = $state<"compact" | "photo">("photo");
+  let activeView = $state<"list" | "detail">("list");
 
   let userEmail = $state<string | null>(null);
   let authMode = $state<"signin" | "signup">("signin");
@@ -53,6 +63,7 @@
 
   let showCreateModal = $state(false);
   let bankNameInput = $state("");
+  let bankCurrencyInput = $state("IDR");
   let bankTargetInput = $state("");
   let bankInitialInput = $state("0");
   let bankPlanAmountInput = $state("0");
@@ -94,11 +105,7 @@
   const visibleBanks = $derived(goalTab === "ongoing" ? ongoingBanks : achievedBanks);
 
   const selectedBank = $derived(
-    visibleBanks.find((b) => b.id === selectedBankId) ??
-      activeBanks.find((b) => b.id === selectedBankId) ??
-      visibleBanks[0] ??
-      activeBanks[0] ??
-      null,
+    activeBanks.find((b) => b.id === selectedBankId) ?? null,
   );
 
   const selectedTransactions = $derived(
@@ -109,29 +116,23 @@
       : [],
   );
 
-  const totalSavings = $derived(
-    activeBanks.reduce((sum, bank) => {
-      const bankTxs = transactions.filter((t) => t.piggy_bank_id === bank.id);
-      return sum + computeBalance(bank.initial_balance, bankTxs);
-    }, 0),
-  );
-
-  function formatIdr(amount: number): string {
-    return new Intl.NumberFormat("id-ID", {
-      style: "currency",
-      currency: "IDR",
-      maximumFractionDigits: 0,
-    }).format(amount);
-  }
+  // Group totals per currency so multi-currency savings are never summed across units.
+  const totalsByCurrency = $derived.by(() => {
+    const map = new Map<string, number>();
+    for (const bank of activeBanks) {
+      const code = (bank.currency || "IDR").toUpperCase();
+      const bal = bankBalance(bank);
+      map.set(code, (map.get(code) ?? 0) + bal);
+    }
+    return Array.from(map.entries()).map(([currency, total]) => ({
+      currency,
+      total,
+    }));
+  });
 
   function bankBalance(bank: PiggyBank): number {
     const bankTxs = transactions.filter((t) => t.piggy_bank_id === bank.id);
     return computeBalance(bank.initial_balance, bankTxs);
-  }
-
-  function progressPercent(balance: number, target: number): number {
-    if (target <= 0) return balance > 0 ? 100 : 0;
-    return Math.max(0, Math.min(100, Math.round((balance / target) * 100)));
   }
 
   function frequencyLabel(freq: PlanFrequency): string {
@@ -152,6 +153,7 @@
     etaText: string | null;
     isAchieved: boolean;
   } {
+    const cur = bank.currency || "IDR";
     if (bank.target_amount > 0 && balance >= bank.target_amount) {
       return {
         remainingText: "Target tercapai",
@@ -162,7 +164,9 @@
 
     const remaining = Math.max(0, bank.target_amount - balance);
     const remainingText =
-      bank.target_amount > 0 ? `Kurang ${formatIdr(remaining)}` : "Tanpa target nominal";
+      bank.target_amount > 0
+        ? `Kurang ${formatMoney(remaining, cur)}`
+        : "Tanpa target nominal";
 
     if (
       bank.plan_frequency === "none" ||
@@ -192,7 +196,7 @@
 
     return {
       remainingText,
-      etaText: `Rencana ${formatIdr(bank.plan_amount)}/${unit}, estimasi ${periods} ${unit} lagi (${formattedDate})`,
+      etaText: `Rencana ${formatMoney(bank.plan_amount, cur)}/${unit}, estimasi ${periods} ${unit} lagi (${formattedDate})`,
       isAchieved: false,
     };
   }
@@ -205,6 +209,26 @@
 
   function toggleTheme() {
     applyTheme(theme === "light" ? "dark" : "light");
+  }
+
+  function setCardLayout(next: "compact" | "photo") {
+    cardLayout = next;
+    localStorage.setItem("celengan_card_layout", next);
+  }
+
+  function openBankDetail(bank: PiggyBank) {
+    selectedBankId = bank.id;
+    confirmDeleteBankId = null;
+    txAmountInput = "";
+    txNoteInput = "";
+    txFileInput = null;
+    activeView = "detail";
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  function backToList() {
+    confirmDeleteBankId = null;
+    activeView = "list";
   }
 
   async function resolveCoverUrls(banks: PiggyBank[]) {
@@ -228,6 +252,7 @@
     const local = await loadLocalState();
     piggyBanks = local.piggyBanks.map((b) => ({
       ...b,
+      currency: b.currency ?? "IDR",
       plan_amount: b.plan_amount ?? 0,
       plan_frequency: b.plan_frequency ?? "none",
       cover_image_key: b.cover_image_key ?? null,
@@ -235,8 +260,15 @@
     transactions = local.transactions;
     outbox = local.outbox;
     lastSyncedSeq = local.lastSyncedSeq;
-    if (!selectedBankId && activeBanks.length > 0) {
-      selectedBankId = activeBanks[0].id;
+
+    if (activeView === "detail" && selectedBankId) {
+      const stillExists = piggyBanks.some(
+        (b) => b.id === selectedBankId && b.deleted_at === null,
+      );
+      if (!stillExists) {
+        activeView = "list";
+        selectedBankId = null;
+      }
     }
     resolveCoverUrls(piggyBanks);
   }
@@ -341,6 +373,11 @@
     const savedTheme = localStorage.getItem("celengan_theme");
     applyTheme(savedTheme === "dark" ? "dark" : "light");
 
+    const savedLayout = localStorage.getItem("celengan_card_layout");
+    if (savedLayout === "compact" || savedLayout === "photo") {
+      cardLayout = savedLayout;
+    }
+
     const handleOnline = () => {
       online = true;
       syncNow();
@@ -432,6 +469,7 @@
     authNameInput = "";
     authPasswordInput = "";
     authError = null;
+    activeView = "list";
     piggyBanks = [];
     transactions = [];
     outbox = [];
@@ -443,6 +481,7 @@
     editingBankId = null;
     editingCoverKey = null;
     bankNameInput = "";
+    bankCurrencyInput = "IDR";
     bankTargetInput = "";
     bankInitialInput = "0";
     bankPlanAmountInput = "0";
@@ -452,23 +491,33 @@
   }
 
   function openEditBankModal(bank: PiggyBank) {
+    const cur = bank.currency || "IDR";
     editingBankId = bank.id;
     editingCoverKey = bank.cover_image_key ?? null;
     bankNameInput = bank.name;
-    bankTargetInput = String(bank.target_amount);
-    bankInitialInput = String(bank.initial_balance);
-    bankPlanAmountInput = String(bank.plan_amount ?? 0);
+    bankCurrencyInput = cur;
+    bankTargetInput = formatNumericInput(String(bank.target_amount), cur);
+    bankInitialInput = formatNumericInput(String(bank.initial_balance), cur) || "0";
+    bankPlanAmountInput = formatNumericInput(String(bank.plan_amount ?? 0), cur) || "0";
     bankPlanFrequencyInput = bank.plan_frequency ?? "none";
     bankCoverFileInput = null;
     showCreateModal = true;
   }
 
+  function reformatModalNominals(nextCurrency: string) {
+    bankCurrencyInput = nextCurrency;
+    bankTargetInput = formatNumericInput(bankTargetInput, nextCurrency);
+    bankInitialInput = formatNumericInput(bankInitialInput, nextCurrency) || "0";
+    bankPlanAmountInput = formatNumericInput(bankPlanAmountInput, nextCurrency) || "0";
+  }
+
   async function handleSaveBank(e: SubmitEvent) {
     e.preventDefault();
     const name = bankNameInput.trim();
-    const target = Number.parseInt(bankTargetInput, 10);
-    const initial = Number.parseInt(bankInitialInput || "0", 10);
-    const planAmt = Number.parseInt(bankPlanAmountInput || "0", 10);
+    const target = parseNumericInput(bankTargetInput);
+    const initial = bankInitialInput.trim() === "" ? 0 : parseNumericInput(bankInitialInput);
+    const planAmt =
+      bankPlanAmountInput.trim() === "" ? 0 : parseNumericInput(bankPlanAmountInput);
 
     if (
       !name ||
@@ -501,6 +550,7 @@
         name,
         target_amount: target,
         initial_balance: initial,
+        currency: bankCurrencyInput,
         plan_amount: planAmt,
         plan_frequency: planAmt > 0 ? bankPlanFrequencyInput : "none",
         cover_image_key: coverKey,
@@ -531,10 +581,9 @@
     };
     await savePiggyBankLocal(deleted);
     confirmDeleteBankId = null;
+    activeView = "list";
+    selectedBankId = null;
     await refreshFromLocal();
-    if (selectedBankId === bank.id) {
-      selectedBankId = visibleBanks[0]?.id ?? activeBanks[0]?.id ?? null;
-    }
     await syncNow();
   }
 
@@ -585,9 +634,9 @@
   async function handleAddTransaction(e: SubmitEvent) {
     e.preventDefault();
     if (!selectedBank) return;
-    const amount = Number.parseInt(txAmountInput, 10);
+    const amount = parseNumericInput(txAmountInput);
     if (Number.isNaN(amount) || amount <= 0) {
-      errorBanner = "Nominal transaksi harus lebih dari Rp0.";
+      errorBanner = "Nominal transaksi harus lebih dari 0.";
       return;
     }
 
@@ -641,7 +690,6 @@
   <header class="border-b border-[var(--surface-plate)] bg-[var(--surface-canvas)]">
     <div class="mx-auto max-w-[1280px] px-4 sm:px-8 py-4 flex flex-wrap items-center justify-between gap-3">
       <div class="flex items-center gap-3">
-        <!-- Brand spark motif: dual violet/orange accent lives inside brand emblem only -->
         <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true" class="shrink-0">
           <circle cx="10" cy="12" r="7" fill="#0447ff" opacity="0.88" />
           <circle cx="15" cy="12" r="6" fill="#ff4704" opacity="0.85" />
@@ -834,17 +882,33 @@
           </div>
         {/if}
       </section>
-    {:else}
-      <!-- Hero Summary Band -->
+    {:else if activeView === "list"}
+      <!-- PAGE 1: Piggy Bank Overview & Selection List -->
       <section
         aria-label="Ringkasan tabungan"
         class="mb-8 rounded-[24px] bg-[var(--surface-card)] p-6 sm:p-8 flex flex-col gap-6 md:flex-row md:items-end md:justify-between"
       >
         <div>
           <p class="text-sm text-[var(--text-smoke)]">Total tabungan terkumpul</p>
-          <h1 class="display-whisper mt-1 text-3xl sm:text-5xl text-[var(--text-ink)] tabular-nums">
-            {formatIdr(totalSavings)}
-          </h1>
+          {#if totalsByCurrency.length <= 1}
+            <h1 class="display-whisper mt-1 text-3xl sm:text-5xl text-[var(--text-ink)] tabular-nums">
+              {formatMoney(
+                totalsByCurrency[0]?.total ?? 0,
+                totalsByCurrency[0]?.currency ?? "IDR",
+              )}
+            </h1>
+          {:else}
+            <h1 class="display-whisper mt-1 text-3xl sm:text-4xl text-[var(--text-ink)] tabular-nums">
+              {formatMoney(totalsByCurrency[0].total, totalsByCurrency[0].currency)}
+            </h1>
+            <div class="mt-2 flex flex-wrap gap-2">
+              {#each totalsByCurrency.slice(1) as item}
+                <span class="rounded-full border border-[var(--surface-plate)] bg-[var(--surface-elevated)] px-3 py-1 text-xs font-medium text-[var(--text-graphite)] tabular-nums">
+                  + {formatMoney(item.total, item.currency)} ({item.currency})
+                </span>
+              {/each}
+            </div>
+          {/if}
         </div>
 
         <div class="flex flex-wrap items-center gap-6">
@@ -871,357 +935,475 @@
         </div>
       </section>
 
-      <div class="grid grid-cols-1 gap-8 lg:grid-cols-12">
-        <!-- Left Column: Celenganku Tabs & Goal Cards -->
-        <section class="lg:col-span-5 space-y-4" aria-label="Daftar celengan">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="inline-flex rounded-full border border-[var(--surface-plate)] bg-[var(--surface-card)] p-1" role="tablist">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={goalTab === "ongoing"}
-                onclick={() => (goalTab = "ongoing")}
-                class="min-h-[44px] inline-flex items-center gap-2 rounded-full px-4 text-sm font-medium {goalTab === 'ongoing'
-                  ? 'bg-[var(--surface-elevated)] text-[var(--text-ink)] shadow-sm'
-                  : 'text-[var(--text-smoke)] hover:text-[var(--text-ink)]'}"
-              >
-                {#if goalTab === "ongoing"}
-                  <span class="h-1.5 w-1.5 rounded-full bg-[#ff4704]" aria-hidden="true"></span>
-                {/if}
-                Berlangsung ({ongoingBanks.length})
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={goalTab === "achieved"}
-                onclick={() => (goalTab = "achieved")}
-                class="min-h-[44px] inline-flex items-center gap-2 rounded-full px-4 text-sm font-medium {goalTab === 'achieved'
-                  ? 'bg-[var(--surface-elevated)] text-[var(--text-ink)] shadow-sm'
-                  : 'text-[var(--text-smoke)] hover:text-[var(--text-ink)]'}"
-              >
-                {#if goalTab === "achieved"}
-                  <span class="h-1.5 w-1.5 rounded-full bg-[var(--semantic-deposit)]" aria-hidden="true"></span>
-                {/if}
-                Tercapai ({achievedBanks.length})
-              </button>
-            </div>
+      <section aria-label="Daftar celengan" class="space-y-5">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div
+            class="inline-flex rounded-full border border-[var(--surface-plate)] bg-[var(--surface-card)] p-1"
+            role="tablist"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={goalTab === "ongoing"}
+              onclick={() => (goalTab = "ongoing")}
+              class="min-h-[44px] inline-flex items-center gap-2 rounded-full px-4 text-sm font-medium {goalTab === 'ongoing'
+                ? 'bg-[var(--surface-elevated)] text-[var(--text-ink)] shadow-sm'
+                : 'text-[var(--text-smoke)] hover:text-[var(--text-ink)]'}"
+            >
+              {#if goalTab === "ongoing"}
+                <span class="h-1.5 w-1.5 rounded-full bg-[#ff4704]" aria-hidden="true"></span>
+              {/if}
+              Berlangsung ({ongoingBanks.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={goalTab === "achieved"}
+              onclick={() => (goalTab = "achieved")}
+              class="min-h-[44px] inline-flex items-center gap-2 rounded-full px-4 text-sm font-medium {goalTab === 'achieved'
+                ? 'bg-[var(--surface-elevated)] text-[var(--text-ink)] shadow-sm'
+                : 'text-[var(--text-smoke)] hover:text-[var(--text-ink)]'}"
+            >
+              {#if goalTab === "achieved"}
+                <span class="h-1.5 w-1.5 rounded-full bg-[var(--semantic-deposit)]" aria-hidden="true"></span>
+              {/if}
+              Tercapai ({achievedBanks.length})
+            </button>
           </div>
 
-          {#if visibleBanks.length === 0}
-            <div class="rounded-[20px] border border-dashed border-[var(--surface-plate)] bg-[var(--surface-card)] p-7 text-center">
-              <p class="text-sm font-medium text-[var(--text-ink)]">
-                {goalTab === "ongoing"
-                  ? "Belum ada celengan yang sedang berjalan."
-                  : "Belum ada celengan yang mencapai target."}
-              </p>
-              <p class="mt-1 text-sm text-[var(--text-smoke)]">
-                {goalTab === "ongoing"
-                  ? "Tekan Buat Celengan di atas untuk mulai menabung."
-                  : "Teruskan setoranmu pada tab Berlangsung hingga mencapai 100%."}
-              </p>
-            </div>
-          {:else}
-            <ul class="space-y-3">
-              {#each visibleBanks as bank (bank.id)}
-                {@const bal = bankBalance(bank)}
-                {@const pct = progressPercent(bal, bank.target_amount)}
-                {@const goal = estimateGoal(bank, bal)}
-                {@const isSelected = selectedBank?.id === bank.id}
-                <li
-                  class="rounded-[20px] p-5 transition-colors {isSelected
-                    ? 'border border-[var(--surface-plate)] bg-[var(--surface-elevated)]'
-                    : 'bg-[var(--surface-card)]'}"
-                  style={isSelected ? "box-shadow: var(--shadow-subtle);" : ""}
+          <div
+            class="inline-flex rounded-full border border-[var(--surface-plate)] bg-[var(--surface-card)] p-1"
+            role="group"
+            aria-label="Tema tampilan kartu"
+          >
+            <button
+              type="button"
+              onclick={() => setCardLayout("photo")}
+              aria-pressed={cardLayout === "photo"}
+              class="min-h-[44px] rounded-full px-4 text-xs font-medium {cardLayout === 'photo'
+                ? 'bg-[var(--surface-elevated)] text-[var(--text-ink)] shadow-sm'
+                : 'text-[var(--text-smoke)] hover:text-[var(--text-ink)]'}"
+            >
+              Foto Besar
+            </button>
+            <button
+              type="button"
+              onclick={() => setCardLayout("compact")}
+              aria-pressed={cardLayout === "compact"}
+              class="min-h-[44px] rounded-full px-4 text-xs font-medium {cardLayout === 'compact'
+                ? 'bg-[var(--surface-elevated)] text-[var(--text-ink)] shadow-sm'
+                : 'text-[var(--text-smoke)] hover:text-[var(--text-ink)]'}"
+            >
+              Compact
+            </button>
+          </div>
+        </div>
+
+        {#if visibleBanks.length === 0}
+          <div class="rounded-[20px] border border-dashed border-[var(--surface-plate)] bg-[var(--surface-card)] p-8 text-center">
+            <p class="text-sm font-medium text-[var(--text-ink)]">
+              {goalTab === "ongoing"
+                ? "Belum ada celengan yang sedang berjalan."
+                : "Belum ada celengan yang mencapai target."}
+            </p>
+            <p class="mt-1 text-sm text-[var(--text-smoke)]">
+              {goalTab === "ongoing"
+                ? "Tekan Buat Celengan di atas untuk mulai menabung."
+                : "Teruskan setoranmu pada tab Berlangsung hingga mencapai 100%."}
+            </p>
+          </div>
+        {:else}
+          <ul
+            class="grid grid-cols-1 gap-4 {cardLayout === 'photo'
+              ? 'md:grid-cols-2 lg:grid-cols-3'
+              : 'md:grid-cols-2'}"
+          >
+            {#each visibleBanks as bank (bank.id)}
+              {@const cur = bank.currency || "IDR"}
+              {@const bal = bankBalance(bank)}
+              {@const prog = getProgressStyle(bal, bank.target_amount)}
+              {@const goal = estimateGoal(bank, bal)}
+              <li>
+                <button
+                  type="button"
+                  onclick={() => openBankDetail(bank)}
+                  class="w-full text-left rounded-[20px] border border-[var(--surface-plate)] bg-[var(--surface-card)] hover:bg-[var(--surface-elevated)] transition-colors overflow-hidden flex flex-col"
                 >
-                  <div class="flex items-start gap-3.5">
-                    {#if bank.cover_image_key && coverUrls[bank.cover_image_key]}
-                      <img
-                        src={coverUrls[bank.cover_image_key]}
-                        alt={`Foto tujuan ${bank.name}`}
-                        width="56"
-                        height="56"
-                        class="h-14 w-14 shrink-0 rounded-xl object-cover border border-[var(--surface-plate)]"
-                      />
-                    {:else}
-                      <div
-                        class="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl bg-[var(--surface-plate)] text-lg font-medium text-[var(--text-graphite)]"
-                        aria-hidden="true"
-                      >
-                        {bank.name.slice(0, 2).toUpperCase()}
-                      </div>
-                    {/if}
-
-                    <button
-                      type="button"
-                      onclick={() => {
-                        selectedBankId = bank.id;
-                        confirmDeleteBankId = null;
-                      }}
-                      class="min-h-[44px] flex-1 text-left"
-                    >
-                      <div class="flex flex-wrap items-center justify-between gap-2">
-                        <span class="font-medium text-[var(--text-ink)]">{bank.name}</span>
-                        <span class="text-xs font-medium text-[var(--text-smoke)] tabular-nums">{pct}%</span>
-                      </div>
-                      <div class="mt-0.5 text-xl font-medium text-[var(--text-ink)] tabular-nums">
-                        {formatIdr(bal)}
-                      </div>
-                      <div class="text-xs text-[var(--text-smoke)] tabular-nums">
-                        Target {formatIdr(bank.target_amount)} · {goal.remainingText}
-                      </div>
-                    </button>
-                  </div>
-
-                  <div class="mt-3.5 h-2 w-full overflow-hidden rounded-full bg-[var(--surface-plate)]">
-                    <div
-                      class="h-full rounded-full {bal < 0 ? 'bg-[var(--semantic-withdrawal)]' : 'bg-[var(--semantic-deposit)]'}"
-                      style="width: {pct}%"
-                    ></div>
-                  </div>
-
-                  {#if goal.etaText}
-                    <p class="mt-2.5 text-xs text-[var(--text-smoke)]">{goal.etaText}</p>
-                  {/if}
-
-                  {#if bal < 0}
-                    <p class="mt-2 text-xs font-medium text-[var(--semantic-withdrawal)]">
-                      Saldo negatif akibat penarikan melebihi dana tercatat.
-                    </p>
-                  {/if}
-
-                  <div class="mt-3 flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--surface-plate)]">
-                    {#if bank.plan_amount > 0 && !goal.isAchieved}
-                      <button
-                        type="button"
-                        disabled={txSubmitting}
-                        onclick={() => handleQuickPlanDeposit(bank)}
-                        class="min-h-[44px] rounded-full bg-[var(--btn-primary-bg)] px-4 py-1.5 text-xs font-medium text-[var(--btn-primary-text)] hover:opacity-90 disabled:opacity-50 tabular-nums"
-                      >
-                        + Setor Cepat {formatIdr(bank.plan_amount)}
-                      </button>
-                    {:else}
-                      <span></span>
-                    {/if}
-
-                    <div class="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onclick={() => openEditBankModal(bank)}
-                        class="min-h-[44px] rounded-full border border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] px-3.5 text-xs font-medium text-[var(--btn-outline-text)] hover:bg-[var(--surface-plate)]"
-                      >
-                        Ubah
-                      </button>
-
-                      {#if confirmDeleteBankId === bank.id}
-                        <button
-                          type="button"
-                          onclick={() => handleDeleteBank(bank)}
-                          class="min-h-[44px] rounded-full bg-[var(--semantic-withdrawal)] px-3.5 text-xs font-medium text-white"
-                        >
-                          Ya, Hapus
-                        </button>
-                        <button
-                          type="button"
-                          onclick={() => (confirmDeleteBankId = null)}
-                          class="min-h-[44px] rounded-full border border-[var(--btn-outline-border)] px-3 text-xs text-[var(--text-smoke)]"
-                        >
-                          Batal
-                        </button>
+                  {#if cardLayout === "photo"}
+                    <div class="w-full aspect-[16/9] bg-[var(--surface-plate)] overflow-hidden">
+                      {#if bank.cover_image_key && coverUrls[bank.cover_image_key]}
+                        <img
+                          src={coverUrls[bank.cover_image_key]}
+                          alt={`Foto tujuan ${bank.name}`}
+                          width="640"
+                          height="360"
+                          class="h-full w-full object-cover"
+                        />
                       {:else}
-                        <button
-                          type="button"
-                          onclick={() => (confirmDeleteBankId = bank.id)}
-                          class="min-h-[44px] rounded-full px-3 text-xs font-medium text-[var(--semantic-withdrawal)] hover:bg-[var(--semantic-alert-bg)]"
-                        >
-                          Hapus
-                        </button>
+                        <div class="h-full w-full flex flex-col items-center justify-center gap-1 px-4 text-center">
+                          <span class="display-whisper text-3xl text-[var(--text-graphite)]">
+                            {bank.name.slice(0, 2).toUpperCase()}
+                          </span>
+                          <span class="text-xs text-[var(--text-smoke)]">{cur}</span>
+                        </div>
                       {/if}
                     </div>
-                  </div>
-                </li>
-              {/each}
-            </ul>
-          {/if}
-        </section>
+                  {/if}
 
-        <!-- Right Column: Quick Transaction & Ledger History -->
-        <section class="lg:col-span-7 space-y-5" aria-label="Detail dan transaksi celengan">
-          {#if selectedBank}
-            {@const selBal = bankBalance(selectedBank)}
-            {@const selGoal = estimateGoal(selectedBank, selBal)}
-            <div
-              class="rounded-[24px] border border-[var(--surface-plate)] bg-[var(--surface-elevated)] p-6"
-              style="box-shadow: var(--shadow-subtle);"
+                  <div class="p-5 w-full">
+                    <div class="flex items-start gap-3.5">
+                      {#if cardLayout === "compact"}
+                        {#if bank.cover_image_key && coverUrls[bank.cover_image_key]}
+                          <img
+                            src={coverUrls[bank.cover_image_key]}
+                            alt={`Foto tujuan ${bank.name}`}
+                            width="56"
+                            height="56"
+                            class="h-14 w-14 shrink-0 rounded-xl object-cover border border-[var(--surface-plate)]"
+                          />
+                        {:else}
+                          <div
+                            class="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl bg-[var(--surface-plate)] text-base font-medium text-[var(--text-graphite)]"
+                            aria-hidden="true"
+                          >
+                            {bank.name.slice(0, 2).toUpperCase()}
+                          </div>
+                        {/if}
+                      {/if}
+
+                      <div class="min-w-0 flex-1">
+                        <div class="flex items-center justify-between gap-2">
+                          <span class="truncate font-medium text-[var(--text-ink)]">
+                            {bank.name}
+                          </span>
+                          <span
+                            class="shrink-0 rounded-full px-3 py-0.5 text-xs font-semibold tabular-nums"
+                            style="background-color: {prog.bgVar}; color: {prog.fgVar};"
+                          >
+                            {bal < 0 ? "Minus" : `${prog.pct}%`}
+                          </span>
+                        </div>
+                        <div class="mt-1 text-xl font-medium text-[var(--text-ink)] tabular-nums">
+                          {formatMoney(bal, cur)}
+                        </div>
+                        <div class="text-xs text-[var(--text-smoke)] tabular-nums">
+                          Target {formatMoney(bank.target_amount, cur)} ({cur}) · {goal.remainingText}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div class="mt-3.5 h-2.5 w-full overflow-hidden rounded-full bg-[var(--surface-plate)]">
+                      <div
+                        class="h-full rounded-full transition-all"
+                        style="width: {bal < 0 ? 100 : prog.pct}%; background-color: {prog.fgVar};"
+                      ></div>
+                    </div>
+
+                    {#if goal.etaText}
+                      <p class="mt-2.5 text-xs text-[var(--text-smoke)]">{goal.etaText}</p>
+                    {/if}
+
+                    <div class="mt-3 flex items-center justify-between text-xs text-[var(--text-graphite)] pt-2.5 border-t border-[var(--surface-plate)]">
+                      <span>Ketuk untuk setor, tarik & riwayat</span>
+                      <span aria-hidden="true">→</span>
+                    </div>
+                  </div>
+                </button>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </section>
+    {:else if selectedBank}
+      <!-- PAGE 2: Dedicated Piggy Bank Detail & Transaction Page -->
+      {@const cur = selectedBank.currency || "IDR"}
+      {@const curMeta = getCurrencyMeta(cur)}
+      {@const selBal = bankBalance(selectedBank)}
+      {@const selProg = getProgressStyle(selBal, selectedBank.target_amount)}
+      {@const selGoal = estimateGoal(selectedBank, selBal)}
+
+      <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
+        <button
+          type="button"
+          onclick={() => backToList()}
+          class="min-h-[44px] rounded-full border border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] px-4 py-2 text-sm font-medium text-[var(--btn-outline-text)] hover:bg-[var(--surface-card)]"
+        >
+          ← Kembali ke Daftar
+        </button>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onclick={() => openEditBankModal(selectedBank)}
+            class="min-h-[44px] rounded-full border border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] px-4 py-2 text-sm font-medium text-[var(--btn-outline-text)] hover:bg-[var(--surface-card)]"
+          >
+            Ubah Celengan
+          </button>
+
+          {#if confirmDeleteBankId === selectedBank.id}
+            <button
+              type="button"
+              onclick={() => handleDeleteBank(selectedBank)}
+              class="min-h-[44px] rounded-full bg-[var(--semantic-withdrawal)] px-4 py-2 text-sm font-medium text-white"
             >
-              <div class="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-[var(--surface-plate)]">
+              Ya, Hapus
+            </button>
+            <button
+              type="button"
+              onclick={() => (confirmDeleteBankId = null)}
+              class="min-h-[44px] rounded-full border border-[var(--btn-outline-border)] px-4 py-2 text-sm text-[var(--text-smoke)]"
+            >
+              Batal
+            </button>
+          {:else}
+            <button
+              type="button"
+              onclick={() => (confirmDeleteBankId = selectedBank.id)}
+              class="min-h-[44px] rounded-full border border-[var(--surface-plate)] px-4 py-2 text-sm font-medium text-[var(--semantic-withdrawal)] hover:bg-[var(--semantic-alert-bg)]"
+            >
+              Hapus Celengan
+            </button>
+          {/if}
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 gap-6 lg:grid-cols-12">
+        <!-- Left Detail Column: Goal Banner & Progress -->
+        <section class="lg:col-span-5 space-y-4">
+          <div
+            class="rounded-[24px] border border-[var(--surface-plate)] bg-[var(--surface-elevated)] overflow-hidden"
+            style="box-shadow: var(--shadow-subtle);"
+          >
+            {#if selectedBank.cover_image_key && coverUrls[selectedBank.cover_image_key]}
+              <div class="w-full aspect-[16/9] bg-[var(--surface-plate)]">
+                <img
+                  src={coverUrls[selectedBank.cover_image_key]}
+                  alt={`Foto tujuan ${selectedBank.name}`}
+                  width="640"
+                  height="360"
+                  class="h-full w-full object-cover"
+                />
+              </div>
+            {/if}
+
+            <div class="p-6 space-y-4">
+              <div class="flex flex-wrap items-start justify-between gap-2">
                 <div>
-                  <h2 class="display-whisper text-2xl text-[var(--text-ink)]">{selectedBank.name}</h2>
-                  <p class="mt-1 text-sm text-[var(--text-smoke)] tabular-nums">
-                    Saldo {formatIdr(selBal)} dari target {formatIdr(selectedBank.target_amount)} ({selGoal.remainingText})
-                  </p>
+                  <span class="text-xs font-medium text-[var(--text-smoke)]">Mata Uang: {cur}</span>
+                  <h1 class="display-whisper mt-0.5 text-3xl text-[var(--text-ink)]">
+                    {selectedBank.name}
+                  </h1>
                 </div>
-                {#if selGoal.isAchieved}
-                  <span class="rounded-full border border-[var(--semantic-deposit)] px-3 py-1 text-xs font-medium text-[var(--semantic-deposit)]">
-                    Target Tercapai
-                  </span>
-                {/if}
+
+                <span
+                  class="rounded-full px-3.5 py-1 text-xs font-semibold tabular-nums"
+                  style="background-color: {selProg.bgVar}; color: {selProg.fgVar};"
+                >
+                  {selBal < 0 ? "Saldo Minus" : `${selProg.pct}%`}
+                </span>
               </div>
 
-              <form onsubmit={handleAddTransaction} class="mt-5 space-y-4">
-                <div class="grid grid-cols-2 gap-2" role="group" aria-label="Jenis transaksi">
-                  <button
-                    type="button"
-                    onclick={() => (txTypeInput = "deposit")}
-                    class="min-h-[44px] rounded-full border px-4 py-2 text-sm font-medium {txTypeInput === 'deposit'
-                      ? 'border-transparent bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)]'
-                      : 'border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] text-[var(--btn-outline-text)]'}"
-                  >
-                    Setor Dana
-                  </button>
-                  <button
-                    type="button"
-                    onclick={() => (txTypeInput = "withdrawal")}
-                    class="min-h-[44px] rounded-full border px-4 py-2 text-sm font-medium {txTypeInput === 'withdrawal'
-                      ? 'border-transparent bg-[var(--semantic-withdrawal)] text-white'
-                      : 'border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] text-[var(--btn-outline-text)]'}"
-                  >
-                    Tarik Dana
-                  </button>
-                </div>
-
-                <!-- Quick preset chips for <30s logging -->
-                <div class="flex flex-wrap gap-2" aria-label="Pilihan nominal cepat">
-                  {#each [10000, 20000, 50000, 100000] as preset}
-                    <button
-                      type="button"
-                      onclick={() => (txAmountInput = String(preset))}
-                      class="min-h-[44px] rounded-full border border-[var(--btn-outline-border)] bg-[var(--surface-card)] px-3.5 text-xs font-medium text-[var(--text-ink)] hover:border-[var(--text-ink)] tabular-nums"
-                    >
-                      {formatIdr(preset)}
-                    </button>
-                  {/each}
-                </div>
-
-                <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div>
-                    <label for="tx-amount" class="block text-sm font-medium text-[var(--text-graphite)]">
-                      Nominal (Rp)
-                    </label>
-                    <input
-                      id="tx-amount"
-                      type="number"
-                      min="1"
-                      step="1"
-                      required
-                      bind:value={txAmountInput}
-                      placeholder="50000"
-                      class="mt-1.5 min-h-[44px] w-full rounded-lg border border-[var(--surface-plate)] bg-[var(--surface-canvas)] px-3 py-2 text-[var(--text-ink)] tabular-nums"
-                    />
-                  </div>
-                  <div>
-                    <label for="tx-note" class="block text-sm font-medium text-[var(--text-graphite)]">
-                      Catatan (opsional)
-                    </label>
-                    <input
-                      id="tx-note"
-                      type="text"
-                      maxlength="250"
-                      bind:value={txNoteInput}
-                      placeholder="Misal: Sisihan harian"
-                      class="mt-1.5 min-h-[44px] w-full rounded-lg border border-[var(--surface-plate)] bg-[var(--surface-canvas)] px-3 py-2 text-[var(--text-ink)]"
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <label for="tx-file" class="block text-sm font-medium text-[var(--text-graphite)]">
-                    Bukti foto atau struk (opsional, diunggah saat online)
-                  </label>
-                  <input
-                    id="tx-file"
-                    type="file"
-                    accept="image/*,application/pdf"
-                    onchange={(ev) => {
-                      const target = ev.currentTarget as HTMLInputElement;
-                      txFileInput = target.files?.[0] ?? null;
-                    }}
-                    class="mt-1.5 block w-full text-sm text-[var(--text-smoke)]"
-                  />
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={txSubmitting}
-                  class="min-h-[44px] w-full rounded-full bg-[var(--btn-primary-bg)] px-5 py-2.5 text-sm font-medium text-[var(--btn-primary-text)] hover:opacity-90 disabled:opacity-50"
-                >
-                  {txSubmitting ? "Menyimpan..." : "Simpan Transaksi"}
-                </button>
-              </form>
-            </div>
-
-            <div class="rounded-[20px] bg-[var(--surface-card)] p-6">
-              <h3 class="text-base font-medium text-[var(--text-ink)]">Riwayat Transaksi</h3>
-
-              {#if selectedTransactions.length === 0}
-                <p class="mt-3 text-sm text-[var(--text-smoke)]">
-                  Belum ada transaksi untuk celengan ini. Catat setoran pertamamu di atas.
+              <div>
+                <p class="text-xs text-[var(--text-smoke)]">Saldo terkumpul</p>
+                <p class="display-whisper mt-0.5 text-4xl text-[var(--text-ink)] tabular-nums">
+                  {formatMoney(selBal, cur)}
                 </p>
-              {:else}
-                <ul class="mt-3 divide-y divide-[var(--surface-plate)]">
-                  {#each selectedTransactions as item (item.id)}
-                    <li class="flex flex-wrap items-center justify-between gap-2 py-3.5">
-                      <div>
-                        <div class="flex items-center gap-2">
-                          <span
-                            class="font-medium tabular-nums {item.tx_type === 'deposit'
-                              ? 'text-[var(--semantic-deposit)]'
-                              : 'text-[var(--semantic-withdrawal)]'}"
-                          >
-                            {item.tx_type === "deposit" ? "+" : "-"}
-                            {formatIdr(item.amount)}
-                          </span>
-                          {#if item.pending_sync}
-                            <span class="rounded-full border border-[var(--surface-plate)] bg-[var(--surface-elevated)] px-2.5 py-0.5 text-xs text-[var(--text-smoke)]">
-                              Menunggu sync
-                            </span>
-                          {/if}
-                        </div>
-                        {#if item.note}
-                          <p class="text-sm text-[var(--text-ink)]">{item.note}</p>
-                        {/if}
-                        <p class="text-xs text-[var(--text-smoke)]">
-                          {new Date(item.occurred_at).toLocaleString("id-ID")}
-                        </p>
-                      </div>
+                <p class="mt-1 text-sm text-[var(--text-smoke)] tabular-nums">
+                  Target {formatMoney(selectedBank.target_amount, cur)} · {selGoal.remainingText}
+                </p>
+              </div>
 
-                      <div class="flex items-center gap-2">
-                        {#if item.attachment_key}
-                          <button
-                            type="button"
-                            onclick={() => handleOpenAttachment(item.attachment_key!)}
-                            class="min-h-[44px] rounded-full border border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] px-3.5 text-xs font-medium text-[var(--btn-outline-text)]"
-                          >
-                            Lihat Bukti
-                          </button>
-                        {/if}
-                        <button
-                          type="button"
-                          onclick={() => handleDeleteTransaction(item)}
-                          class="min-h-[44px] rounded-full px-3 text-xs font-medium text-[var(--semantic-withdrawal)] hover:bg-[var(--semantic-alert-bg)]"
-                        >
-                          Hapus
-                        </button>
-                      </div>
-                    </li>
-                  {/each}
-                </ul>
+              <div class="h-3 w-full overflow-hidden rounded-full bg-[var(--surface-plate)]">
+                <div
+                  class="h-full rounded-full transition-all"
+                  style="width: {selBal < 0 ? 100 : selProg.pct}%; background-color: {selProg.fgVar};"
+                ></div>
+              </div>
+
+              {#if selGoal.etaText}
+                <p class="text-xs text-[var(--text-smoke)]">{selGoal.etaText}</p>
+              {/if}
+
+              {#if selBal < 0}
+                <p class="text-xs font-medium text-[var(--semantic-withdrawal)]">
+                  Saldo negatif akibat penarikan melebihi dana tercatat.
+                </p>
+              {/if}
+
+              {#if selectedBank.plan_amount > 0 && !selGoal.isAchieved}
+                <button
+                  type="button"
+                  disabled={txSubmitting}
+                  onclick={() => handleQuickPlanDeposit(selectedBank)}
+                  class="min-h-[44px] w-full rounded-full bg-[var(--btn-primary-bg)] px-5 py-2.5 text-sm font-medium text-[var(--btn-primary-text)] hover:opacity-90 disabled:opacity-50 tabular-nums"
+                >
+                  + Setor Cepat {formatMoney(selectedBank.plan_amount, cur)}
+                </button>
               {/if}
             </div>
-          {:else}
-            <div class="rounded-[20px] bg-[var(--surface-card)] p-6 text-sm text-[var(--text-smoke)]">
-              Pilih atau buat celengan terlebih dahulu untuk melihat riwayat dan mencatat transaksi.
-            </div>
-          {/if}
+          </div>
+        </section>
+
+        <!-- Right Detail Column: Add/Withdraw Form & History -->
+        <section class="lg:col-span-7 space-y-5">
+          <div
+            class="rounded-[24px] border border-[var(--surface-plate)] bg-[var(--surface-elevated)] p-6"
+            style="box-shadow: var(--shadow-subtle);"
+          >
+            <h2 class="text-lg font-medium text-[var(--text-ink)]">Catat Setoran atau Penarikan</h2>
+
+            <form onsubmit={handleAddTransaction} class="mt-4 space-y-4">
+              <div class="grid grid-cols-2 gap-2" role="group" aria-label="Jenis transaksi">
+                <button
+                  type="button"
+                  onclick={() => (txTypeInput = "deposit")}
+                  class="min-h-[44px] rounded-full border px-4 py-2 text-sm font-medium {txTypeInput === 'deposit'
+                    ? 'border-transparent bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)]'
+                    : 'border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] text-[var(--btn-outline-text)]'}"
+                >
+                  Setor Dana
+                </button>
+                <button
+                  type="button"
+                  onclick={() => (txTypeInput = "withdrawal")}
+                  class="min-h-[44px] rounded-full border px-4 py-2 text-sm font-medium {txTypeInput === 'withdrawal'
+                    ? 'border-transparent bg-[var(--semantic-withdrawal)] text-white'
+                    : 'border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] text-[var(--btn-outline-text)]'}"
+                >
+                  Tarik Dana
+                </button>
+              </div>
+
+              <div class="flex flex-wrap gap-2" aria-label="Pilihan nominal cepat">
+                {#each curMeta.presets as preset}
+                  <button
+                    type="button"
+                    onclick={() => (txAmountInput = formatNumericInput(String(preset), cur))}
+                    class="min-h-[44px] rounded-full border border-[var(--btn-outline-border)] bg-[var(--surface-card)] px-3.5 text-xs font-medium text-[var(--text-ink)] hover:border-[var(--text-ink)] tabular-nums"
+                  >
+                    {formatMoney(preset, cur)}
+                  </button>
+                {/each}
+              </div>
+
+              <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label for="tx-amount" class="block text-sm font-medium text-[var(--text-graphite)]">
+                    Nominal ({cur})
+                  </label>
+                  <input
+                    id="tx-amount"
+                    type="text"
+                    inputmode="numeric"
+                    required
+                    value={txAmountInput}
+                    oninput={(ev) => {
+                      const target = ev.currentTarget as HTMLInputElement;
+                      txAmountInput = formatNumericInput(target.value, cur);
+                    }}
+                    placeholder={formatNumericInput("50000", cur)}
+                    class="mt-1.5 min-h-[44px] w-full rounded-lg border border-[var(--surface-plate)] bg-[var(--surface-canvas)] px-3 py-2 text-[var(--text-ink)] tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label for="tx-note" class="block text-sm font-medium text-[var(--text-graphite)]">
+                    Catatan (opsional)
+                  </label>
+                  <input
+                    id="tx-note"
+                    type="text"
+                    maxlength="250"
+                    bind:value={txNoteInput}
+                    placeholder="Misal: Sisihan harian"
+                    class="mt-1.5 min-h-[44px] w-full rounded-lg border border-[var(--surface-plate)] bg-[var(--surface-canvas)] px-3 py-2 text-[var(--text-ink)]"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label for="tx-file" class="block text-sm font-medium text-[var(--text-graphite)]">
+                  Bukti foto atau struk (opsional, diunggah saat online)
+                </label>
+                <input
+                  id="tx-file"
+                  type="file"
+                  accept="image/*,application/pdf"
+                  onchange={(ev) => {
+                    const target = ev.currentTarget as HTMLInputElement;
+                    txFileInput = target.files?.[0] ?? null;
+                  }}
+                  class="mt-1.5 block w-full text-sm text-[var(--text-smoke)]"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={txSubmitting}
+                class="min-h-[44px] w-full rounded-full bg-[var(--btn-primary-bg)] px-5 py-2.5 text-sm font-medium text-[var(--btn-primary-text)] hover:opacity-90 disabled:opacity-50"
+              >
+                {txSubmitting ? "Menyimpan..." : "Simpan Transaksi"}
+              </button>
+            </form>
+          </div>
+
+          <div class="rounded-[20px] bg-[var(--surface-card)] p-6">
+            <h3 class="text-base font-medium text-[var(--text-ink)]">Riwayat Transaksi</h3>
+
+            {#if selectedTransactions.length === 0}
+              <p class="mt-3 text-sm text-[var(--text-smoke)]">
+                Belum ada transaksi untuk celengan ini. Catat setoran pertamamu di atas.
+              </p>
+            {:else}
+              <ul class="mt-3 divide-y divide-[var(--surface-plate)]">
+                {#each selectedTransactions as item (item.id)}
+                  <li class="flex flex-wrap items-center justify-between gap-2 py-3.5">
+                    <div>
+                      <div class="flex items-center gap-2">
+                        <span
+                          class="font-medium tabular-nums {item.tx_type === 'deposit'
+                            ? 'text-[var(--semantic-deposit)]'
+                            : 'text-[var(--semantic-withdrawal)]'}"
+                        >
+                          {item.tx_type === "deposit" ? "+" : "-"}
+                          {formatMoney(item.amount, cur)}
+                        </span>
+                        {#if item.pending_sync}
+                          <span class="rounded-full border border-[var(--surface-plate)] bg-[var(--surface-elevated)] px-2.5 py-0.5 text-xs text-[var(--text-smoke)]">
+                            Menunggu sync
+                          </span>
+                        {/if}
+                      </div>
+                      {#if item.note}
+                        <p class="text-sm text-[var(--text-ink)]">{item.note}</p>
+                      {/if}
+                      <p class="text-xs text-[var(--text-smoke)]">
+                        {new Date(item.occurred_at).toLocaleString("id-ID")}
+                      </p>
+                    </div>
+
+                    <div class="flex items-center gap-2">
+                      {#if item.attachment_key}
+                        <button
+                          type="button"
+                          onclick={() => handleOpenAttachment(item.attachment_key!)}
+                          class="min-h-[44px] rounded-full border border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] px-3.5 text-xs font-medium text-[var(--btn-outline-text)]"
+                        >
+                          Lihat Bukti
+                        </button>
+                      {/if}
+                      <button
+                        type="button"
+                        onclick={() => handleDeleteTransaction(item)}
+                        class="min-h-[44px] rounded-full px-3 text-xs font-medium text-[var(--semantic-withdrawal)] hover:bg-[var(--semantic-alert-bg)]"
+                      >
+                        Hapus
+                      </button>
+                    </div>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+          </div>
         </section>
       </div>
     {/if}
@@ -1234,7 +1416,7 @@
 
 {#if showCreateModal}
   <div
-    class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+    class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
     role="dialog"
     aria-modal="true"
     aria-labelledby="modal-title"
@@ -1258,49 +1440,76 @@
       </div>
 
       <form onsubmit={handleSaveBank} class="mt-5 space-y-4">
-        <div>
-          <label for="bank-name" class="block text-sm font-medium text-[var(--text-graphite)]">
-            Nama Celengan
-          </label>
-          <input
-            id="bank-name"
-            type="text"
-            required
-            maxlength="100"
-            bind:value={bankNameInput}
-            placeholder="Misal: Dana Darurat"
-            class="mt-1.5 min-h-[44px] w-full rounded-lg border border-[var(--surface-plate)] bg-[var(--surface-canvas)] px-3 py-2 text-[var(--text-ink)]"
-          />
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div class="sm:col-span-2">
+            <label for="bank-name" class="block text-sm font-medium text-[var(--text-graphite)]">
+              Nama Celengan
+            </label>
+            <input
+              id="bank-name"
+              type="text"
+              required
+              maxlength="100"
+              bind:value={bankNameInput}
+              placeholder="Misal: Dana Darurat"
+              class="mt-1.5 min-h-[44px] w-full rounded-lg border border-[var(--surface-plate)] bg-[var(--surface-canvas)] px-3 py-2 text-[var(--text-ink)]"
+            />
+          </div>
+
+          <div>
+            <label for="bank-currency" class="block text-sm font-medium text-[var(--text-graphite)]">
+              Mata Uang
+            </label>
+            <select
+              id="bank-currency"
+              value={bankCurrencyInput}
+              onchange={(ev) => {
+                const target = ev.currentTarget as HTMLSelectElement;
+                reformatModalNominals(target.value);
+              }}
+              class="mt-1.5 min-h-[44px] w-full rounded-lg border border-[var(--surface-plate)] bg-[var(--surface-canvas)] px-3 py-2 text-sm text-[var(--text-ink)]"
+            >
+              {#each CURRENCIES as c}
+                <option value={c.code}>{c.code}</option>
+              {/each}
+            </select>
+          </div>
         </div>
 
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div>
             <label for="bank-target" class="block text-sm font-medium text-[var(--text-graphite)]">
-              Target Nominal (Rp)
+              Target Nominal ({bankCurrencyInput})
             </label>
             <input
               id="bank-target"
-              type="number"
-              min="0"
-              step="1"
+              type="text"
+              inputmode="numeric"
               required
-              bind:value={bankTargetInput}
-              placeholder="5000000"
+              value={bankTargetInput}
+              oninput={(ev) => {
+                const target = ev.currentTarget as HTMLInputElement;
+                bankTargetInput = formatNumericInput(target.value, bankCurrencyInput);
+              }}
+              placeholder={formatNumericInput("5000000", bankCurrencyInput)}
               class="mt-1.5 min-h-[44px] w-full rounded-lg border border-[var(--surface-plate)] bg-[var(--surface-canvas)] px-3 py-2 text-[var(--text-ink)] tabular-nums"
             />
           </div>
 
           <div>
             <label for="bank-initial" class="block text-sm font-medium text-[var(--text-graphite)]">
-              Saldo Awal (Rp)
+              Saldo Awal ({bankCurrencyInput})
             </label>
             <input
               id="bank-initial"
-              type="number"
-              min="0"
-              step="1"
+              type="text"
+              inputmode="numeric"
               required
-              bind:value={bankInitialInput}
+              value={bankInitialInput}
+              oninput={(ev) => {
+                const target = ev.currentTarget as HTMLInputElement;
+                bankInitialInput = formatNumericInput(target.value, bankCurrencyInput);
+              }}
               class="mt-1.5 min-h-[44px] w-full rounded-lg border border-[var(--surface-plate)] bg-[var(--surface-canvas)] px-3 py-2 text-[var(--text-ink)] tabular-nums"
             />
           </div>
@@ -1328,16 +1537,19 @@
             </div>
             <div>
               <label for="bank-plan-amount" class="block text-xs text-[var(--text-smoke)]">
-                Nominal per Periode (Rp)
+                Nominal per Periode ({bankCurrencyInput})
               </label>
               <input
                 id="bank-plan-amount"
-                type="number"
-                min="0"
-                step="1"
-                bind:value={bankPlanAmountInput}
+                type="text"
+                inputmode="numeric"
+                value={bankPlanAmountInput}
+                oninput={(ev) => {
+                  const target = ev.currentTarget as HTMLInputElement;
+                  bankPlanAmountInput = formatNumericInput(target.value, bankCurrencyInput);
+                }}
                 disabled={bankPlanFrequencyInput === "none"}
-                placeholder="50000"
+                placeholder={formatNumericInput("50000", bankCurrencyInput)}
                 class="mt-1 min-h-[44px] w-full rounded-lg border border-[var(--surface-plate)] bg-[var(--surface-elevated)] px-3 py-2 text-sm text-[var(--text-ink)] tabular-nums disabled:opacity-50"
               />
             </div>

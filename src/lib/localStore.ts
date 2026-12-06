@@ -95,6 +95,7 @@ export async function savePiggyBankLocal(bank: PiggyBank): Promise<void> {
       name: bank.name,
       target_amount: bank.target_amount,
       initial_balance: bank.initial_balance,
+      currency: bank.currency ?? "IDR",
       plan_amount: bank.plan_amount ?? 0,
       plan_frequency: bank.plan_frequency ?? "none",
       cover_image_key: bank.cover_image_key ?? null,

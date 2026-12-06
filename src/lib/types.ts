@@ -6,6 +6,7 @@ export interface PiggyBank {
   name: string;
   target_amount: number;
   initial_balance: number;
+  currency: string;
   plan_amount: number;
   plan_frequency: PlanFrequency;
   cover_image_key: string | null;

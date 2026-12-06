@@ -150,6 +150,7 @@ app.get("/api/v1/summary", requireAuth, async (c) => {
     `SELECT
        pb.id,
        pb.name,
+       pb.currency,
        pb.target_amount::text AS target_amount,
        pb.initial_balance::text AS initial_balance,
        (pb.initial_balance + COALESCE(SUM(
@@ -174,7 +175,7 @@ app.post("/api/v1/realtime/seal", requireAuth, async (c) => {
 
   if (target === "piggy_banks") {
     const query = rawSql(
-      `SELECT id, name, target_amount, initial_balance, plan_amount, plan_frequency, cover_image_key, updated_at, deleted_at, server_seq
+      `SELECT id, name, target_amount, initial_balance, currency, plan_amount, plan_frequency, cover_image_key, updated_at, deleted_at, server_seq
        FROM piggy_banks
        WHERE user_id = $1
        ORDER BY server_seq DESC

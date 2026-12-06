@@ -70,12 +70,18 @@ impl PlanFrequency {
     }
 }
 
+pub fn default_currency() -> String {
+    "IDR".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PiggyBankDto {
     pub id: Uuid,
     pub name: String,
     pub target_amount: i64,
     pub initial_balance: i64,
+    #[serde(default = "default_currency")]
+    pub currency: String,
     #[serde(default)]
     pub plan_amount: i64,
     #[serde(default)]
@@ -108,6 +114,8 @@ pub struct PiggyBankMutation {
     pub name: String,
     pub target_amount: i64,
     pub initial_balance: i64,
+    #[serde(default = "default_currency")]
+    pub currency: String,
     #[serde(default)]
     pub plan_amount: i64,
     #[serde(default)]
@@ -213,6 +221,10 @@ pub fn validate_piggy_bank_mutation(m: &PiggyBankMutation) -> Result<(), String>
     if m.plan_amount < 0 {
         return Err("Plan amount cannot be negative".to_string());
     }
+    let currency = m.currency.trim();
+    if currency.len() != 3 || !currency.chars().all(|c| c.is_ascii_alphabetic()) {
+        return Err("Currency must be a 3-letter ISO code".to_string());
+    }
     if let Some(key) = &m.cover_image_key {
         let trimmed_key = key.trim();
         if trimmed_key.len() > MAX_ATTACHMENT_KEY_LEN || trimmed_key.contains("..") {
@@ -314,6 +326,7 @@ mod tests {
             name: "   ".to_string(),
             target_amount: 100_000,
             initial_balance: 0,
+            currency: "IDR".to_string(),
             plan_amount: 0,
             plan_frequency: PlanFrequency::None,
             cover_image_key: None,
@@ -321,6 +334,20 @@ mod tests {
             deleted_at: None,
         };
         assert!(validate_piggy_bank_mutation(&bad_bank).is_err());
+
+        let bad_currency = PiggyBankMutation {
+            id: Uuid::new_v4(),
+            name: "Tabungan USD".to_string(),
+            target_amount: 1000,
+            initial_balance: 0,
+            currency: "US".to_string(),
+            plan_amount: 0,
+            plan_frequency: PlanFrequency::None,
+            cover_image_key: None,
+            client_updated_at: now,
+            deleted_at: None,
+        };
+        assert!(validate_piggy_bank_mutation(&bad_currency).is_err());
 
         let bad_tx = TransactionMutation {
             id: Uuid::new_v4(),

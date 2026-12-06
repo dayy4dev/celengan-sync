@@ -16,37 +16,58 @@
   --btn-outline-text: #000000;
   --btn-outline-border: #ebe8e4;
 
-  --spark-violet: #0447ff;
-  --spark-orange: #ff4704;
-
   --semantic-deposit: #14532d;
   --semantic-withdrawal: #991b1b;
   --semantic-alert-bg: #fef2f2;
 
+  /* Dynamic progress capsule & bar tokens */
+  --prog-neg-bg: #fee2e2;
+  --prog-neg-fg: #991b1b;
+  --prog-low-bg: #ffedd5;
+  --prog-low-fg: #9a3412;
+  --prog-mid-bg: #fef9c3;
+  --prog-mid-fg: #854d0e;
+  --prog-high-bg: #dbeafe;
+  --prog-high-fg: #1d4ed8;
+  --prog-done-bg: #dcfce7;
+  --prog-done-fg: #14532d;
+
   --shadow-subtle: rgba(0, 0, 0, 0.4) 0px 0px 1px 0px, rgba(0, 0, 0, 0.04) 0px 1px 1px 0px, rgba(0, 0, 0, 0.04) 0px 2px 4px 0px;
 }
 
+/* GitHub.com Dark Default palette */
 [data-theme="dark"] {
-  --surface-canvas: #141312;
-  --surface-card: #1e1c1a;
-  --surface-elevated: #24211f;
-  --surface-plate: #2e2b28;
+  --surface-canvas: #0d1117;
+  --surface-card: #161b22;
+  --surface-elevated: #21262d;
+  --surface-plate: #30363d;
 
-  --text-ink: #f7f5f2;
-  --text-graphite: #dcd6ce;
-  --text-smoke: #b8b2aa;
+  --text-ink: #f0f6fc;
+  --text-graphite: #c9d1d9;
+  --text-smoke: #9198a1;
 
-  --btn-primary-bg: #f7f5f2;
-  --btn-primary-text: #141312;
-  --btn-outline-bg: #1e1c1a;
-  --btn-outline-text: #f7f5f2;
-  --btn-outline-border: #383430;
+  --btn-primary-bg: #f0f6fc;
+  --btn-primary-text: #0d1117;
+  --btn-outline-bg: #21262d;
+  --btn-outline-text: #f0f6fc;
+  --btn-outline-border: #30363d;
 
   --semantic-deposit: #4ade80;
   --semantic-withdrawal: #fca5a5;
-  --semantic-alert-bg: #3b1717;
+  --semantic-alert-bg: #451a1a;
 
-  --shadow-subtle: rgba(0, 0, 0, 0.6) 0px 1px 2px 0px, rgba(255, 255, 255, 0.06) 0px 0px 0px 1px inset;
+  --prog-neg-bg: #451a1a;
+  --prog-neg-fg: #fca5a5;
+  --prog-low-bg: #431407;
+  --prog-low-fg: #fdba74;
+  --prog-mid-bg: #422006;
+  --prog-mid-fg: #fde047;
+  --prog-high-bg: #172554;
+  --prog-high-fg: #93c5fd;
+  --prog-done-bg: #052e16;
+  --prog-done-fg: #4ade80;
+
+  --shadow-subtle: rgba(1, 4, 9, 0.6) 0px 1px 3px 0px, rgba(240, 246, 252, 0.06) 0px 0px 0px 1px inset;
 }
 
 @layer base {
