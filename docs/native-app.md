@@ -75,6 +75,11 @@ upload images; a real signed-in account can do both.
 Neon Auth rejects requests without an `Origin` header (`MISSING_ORIGIN`); the core sends
 `Origin: http://localhost`, the same origin the Capacitor build used.
 
+The backend resolves an authenticated request to an existing `users` row by email, so a Neon
+sign-in and a dev-login token for the same address share one dataset instead of creating a second
+identity. Verified with `test@gmail.com`: data created through the dev path is visible after a real
+password sign-in, and cover/receipt uploads succeed for the real account.
+
 ## Measured on MuMu emulator (x86_64), release build
 
 | Metric | WebView APK | Native APK |
