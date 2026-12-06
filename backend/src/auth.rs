@@ -146,17 +146,40 @@ impl FromRequestParts<AppState> for AuthUser {
                 .ok_or(AppError::Unauthorized)?,
         };
 
-        if let Some(jwks) = &state.jwks_verifier {
-            if let Ok(user) = jwks.verify(&token).await {
-                return Ok(user);
+        let user = if let Some(jwks) = &state.jwks_verifier {
+            match jwks.verify(&token).await {
+                Ok(user) => Some(user),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
+        let user = match user {
+            Some(user) => user,
+            None => match &state.config.jwt_secret {
+                Some(secret) => verify_jwt(&token, secret)?,
+                None => return Err(AppError::Unauthorized),
+            },
+        };
+
+        // Neon subjects and dev-login both map to one row per email, so a user keeps the same
+        // data across sign-in methods instead of getting a second identity.
+        if let Some(email) = user.email.as_deref() {
+            let existing: Option<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE lower(email) = lower($1)")
+                .bind(email)
+                .fetch_optional(&state.pool)
+                .await
+                .unwrap_or(None);
+            if let Some(id) = existing {
+                return Ok(AuthUser {
+                    id,
+                    email: user.email,
+                });
             }
         }
 
-        if let Some(secret) = &state.config.jwt_secret {
-            return verify_jwt(&token, secret);
-        }
-
-        Err(AppError::Unauthorized)
+        Ok(user)
     }
 }
 
