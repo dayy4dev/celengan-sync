@@ -10,6 +10,8 @@ pub struct AppConfig {
     pub port: u16,
     pub cors_origin: String,
     pub allow_dev_auth: bool,
+    // When non-empty, dev-login is limited to these emails so a public deployment cannot mint tokens for real accounts.
+    pub dev_auth_emails: Vec<String>,
 }
 
 impl AppConfig {
@@ -60,6 +62,13 @@ impl AppConfig {
         let cors_origin =
             env::var("CORS_ORIGIN").unwrap_or_else(|_| "http://localhost:5173".to_string());
 
+        let dev_auth_emails = env::var("DEV_AUTH_EMAILS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+
         Ok(Self {
             database_url,
             database_url_unpooled,
@@ -69,6 +78,7 @@ impl AppConfig {
             port,
             cors_origin,
             allow_dev_auth,
+            dev_auth_emails,
         })
     }
 }

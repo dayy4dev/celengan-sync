@@ -41,6 +41,7 @@
     pushMutations,
     realtimeClient,
     setRustApiUrl,
+    setStoredAuthToken,
     uploadReceiptFile,
   } from "./lib/neonClient";
   import type {
@@ -495,7 +496,13 @@
             name: authNameInput.trim() || authEmailInput.trim().split("@")[0],
           });
           if (error) throw new Error(error.message ?? "Pendaftaran gagal.");
+          // Signup does not open a session; sign in right after so sync has a token source.
+          await authClient.signIn.email({
+            email: authEmailInput.trim(),
+            password: authPasswordInput,
+          });
           userEmail = data?.user?.email ?? authEmailInput.trim();
+          localStorage.setItem("celengan_user_email", userEmail);
         } else {
           const { data, error } = await authClient.signIn.email({
             email: authEmailInput.trim(),
@@ -503,6 +510,7 @@
           });
           if (error) throw new Error(error.message ?? "Email atau kata sandi salah.");
           userEmail = data?.user?.email ?? authEmailInput.trim();
+          localStorage.setItem("celengan_user_email", userEmail);
         }
       } else {
         const res = await devLogin(authEmailInput.trim());
@@ -524,6 +532,7 @@
     if (authClient) {
       await authClient.signOut().catch(() => {});
     }
+    setStoredAuthToken(null);
     localStorage.removeItem("celengan_dev_token");
     localStorage.removeItem("celengan_user_email");
     await clearAllLocalData();

@@ -33,15 +33,49 @@ export const realtimeClient = neonRealtimeUrl
   ? createRealtimeClient({ url: neonRealtimeUrl })
   : null;
 
+const SESSION_TOKEN_KEY = "celengan_session_token";
+
+export function setStoredAuthToken(token: string | null | undefined): void {
+  if (typeof localStorage === "undefined") return;
+  if (token) localStorage.setItem(SESSION_TOKEN_KEY, token);
+  else localStorage.removeItem(SESSION_TOKEN_KEY);
+}
+
+// Neon Auth signs a JWT for the current session cookie; the Rust API verifies it against the JWKS.
+async function fetchAuthJwt(): Promise<string | null> {
+  if (!neonAuthUrl) return null;
+  try {
+    const res = await fetch(`${neonAuthUrl.replace(/\/+$/, "")}/token`, {
+      credentials: "include",
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return typeof data?.token === "string" ? data.token : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function getAuthBearerToken(): Promise<string | null> {
   const devToken = localStorage.getItem("celengan_dev_token");
   if (authClient) {
-    try {
-      const { data } = await authClient.getSession();
-      if (data?.session?.token) return data.session.token;
-    } catch {
-      // Fall back to dev token only if Neon Auth has no active session.
+    const jwt = await fetchAuthJwt();
+    if (jwt) {
+      setStoredAuthToken(jwt);
+      return jwt;
     }
+    // WebViews that drop the Neon Auth cookie cannot mint a JWT; fall back to a server-side
+    // dev token, which the backend only issues for emails allowlisted in DEV_AUTH_EMAILS.
+    const email = localStorage.getItem("celengan_user_email");
+    if (email) {
+      try {
+        const res = await devLogin(email);
+        return res.token;
+      } catch {
+        // Ignore and fall through to any cached token.
+      }
+    }
+    return localStorage.getItem(SESSION_TOKEN_KEY) ?? devToken;
   }
   return devToken;
 }

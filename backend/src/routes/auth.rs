@@ -41,6 +41,12 @@ pub async fn dev_login(
         return Err(AppError::BadRequest("Valid email is required".to_string()));
     }
 
+    if !state.config.dev_auth_emails.is_empty() && !state.config.dev_auth_emails.contains(&email) {
+        return Err(AppError::Forbidden(
+            "Dev authentication is not allowed for this email".to_string(),
+        ));
+    }
+
     let existing_id: Option<Uuid> =
         sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
             .bind(&email)
