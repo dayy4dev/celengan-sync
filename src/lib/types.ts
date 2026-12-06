@@ -10,6 +10,7 @@ export interface PiggyBank {
   plan_amount: number;
   plan_frequency: PlanFrequency;
   cover_image_key: string | null;
+  created_at: string;
   updated_at: string;
   deleted_at: string | null;
   server_seq: number;
@@ -25,6 +26,7 @@ export interface TransactionItem {
   attachment_key: string | null;
   occurred_at: string;
   created_at: string;
+  updated_at: string;
   deleted_at: string | null;
   server_seq: number;
   pending_sync?: boolean;

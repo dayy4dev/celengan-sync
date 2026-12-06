@@ -88,6 +88,8 @@ pub struct PiggyBankDto {
     pub plan_frequency: PlanFrequency,
     #[serde(default)]
     pub cover_image_key: Option<String>,
+    #[serde(default = "Utc::now")]
+    pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub deleted_at: Option<DateTime<Utc>>,
     pub server_seq: i64,
@@ -104,6 +106,8 @@ pub struct TransactionDto {
     pub attachment_key: Option<String>,
     pub occurred_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
+    #[serde(default = "Utc::now")]
+    pub updated_at: DateTime<Utc>,
     pub deleted_at: Option<DateTime<Utc>>,
     pub server_seq: i64,
 }
@@ -122,6 +126,8 @@ pub struct PiggyBankMutation {
     pub plan_frequency: PlanFrequency,
     #[serde(default)]
     pub cover_image_key: Option<String>,
+    #[serde(default)]
+    pub client_created_at: Option<DateTime<Utc>>,
     pub client_updated_at: DateTime<Utc>,
     pub deleted_at: Option<DateTime<Utc>>,
 }
@@ -136,6 +142,8 @@ pub struct TransactionMutation {
     #[serde(default)]
     pub attachment_key: Option<String>,
     pub occurred_at: DateTime<Utc>,
+    #[serde(default)]
+    pub client_updated_at: Option<DateTime<Utc>>,
     pub deleted_at: Option<DateTime<Utc>>,
 }
 
@@ -270,6 +278,7 @@ mod tests {
                 attachment_key: None,
                 occurred_at: now,
                 created_at: now,
+                updated_at: now,
                 deleted_at: None,
                 server_seq: 1,
             },
@@ -282,6 +291,7 @@ mod tests {
                 attachment_key: None,
                 occurred_at: now,
                 created_at: now,
+                updated_at: now,
                 deleted_at: None,
                 server_seq: 2,
             },
@@ -294,6 +304,7 @@ mod tests {
                 attachment_key: None,
                 occurred_at: now,
                 created_at: now,
+                updated_at: now,
                 deleted_at: Some(now),
                 server_seq: 3,
             },
@@ -330,6 +341,7 @@ mod tests {
             plan_amount: 0,
             plan_frequency: PlanFrequency::None,
             cover_image_key: None,
+            client_created_at: Some(now),
             client_updated_at: now,
             deleted_at: None,
         };
@@ -344,6 +356,7 @@ mod tests {
             plan_amount: 0,
             plan_frequency: PlanFrequency::None,
             cover_image_key: None,
+            client_created_at: Some(now),
             client_updated_at: now,
             deleted_at: None,
         };
@@ -357,6 +370,7 @@ mod tests {
             note: None,
             attachment_key: None,
             occurred_at: now,
+            client_updated_at: Some(now),
             deleted_at: None,
         };
         assert!(validate_transaction_mutation(&bad_tx).is_err());

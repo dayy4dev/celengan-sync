@@ -175,7 +175,7 @@ app.post("/api/v1/realtime/seal", requireAuth, async (c) => {
 
   if (target === "piggy_banks") {
     const query = rawSql(
-      `SELECT id, name, target_amount, initial_balance, currency, plan_amount, plan_frequency, cover_image_key, updated_at, deleted_at, server_seq
+      `SELECT id, name, target_amount, initial_balance, currency, plan_amount, plan_frequency, cover_image_key, created_at, updated_at, deleted_at, server_seq
        FROM piggy_banks
        WHERE user_id = $1
        ORDER BY server_seq DESC
@@ -189,7 +189,7 @@ app.post("/api/v1/realtime/seal", requireAuth, async (c) => {
   if (target === "transactions") {
     const query = body.piggyBankId
       ? rawSql(
-          `SELECT id, piggy_bank_id, tx_type, amount, note, attachment_key, occurred_at, created_at, deleted_at, server_seq
+          `SELECT id, piggy_bank_id, tx_type, amount, note, attachment_key, occurred_at, created_at, updated_at, deleted_at, server_seq
            FROM transactions
            WHERE user_id = $1 AND piggy_bank_id = $2
            ORDER BY occurred_at DESC
@@ -197,7 +197,7 @@ app.post("/api/v1/realtime/seal", requireAuth, async (c) => {
           [pgParam.text("uuid", userUuid), pgParam.text("uuid", body.piggyBankId)],
         )
       : rawSql(
-          `SELECT id, piggy_bank_id, tx_type, amount, note, attachment_key, occurred_at, created_at, deleted_at, server_seq
+          `SELECT id, piggy_bank_id, tx_type, amount, note, attachment_key, occurred_at, created_at, updated_at, deleted_at, server_seq
            FROM transactions
            WHERE user_id = $1
            ORDER BY server_seq DESC

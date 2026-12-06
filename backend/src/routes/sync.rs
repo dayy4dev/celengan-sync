@@ -35,6 +35,7 @@ struct PiggyBankRow {
     plan_amount: i64,
     plan_frequency: String,
     cover_image_key: Option<String>,
+    created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     deleted_at: Option<DateTime<Utc>>,
     server_seq: i64,
@@ -56,6 +57,7 @@ impl TryFrom<PiggyBankRow> for PiggyBankDto {
             plan_amount: r.plan_amount,
             plan_frequency,
             cover_image_key: r.cover_image_key,
+            created_at: r.created_at,
             updated_at: r.updated_at,
             deleted_at: r.deleted_at,
             server_seq: r.server_seq,
@@ -73,6 +75,7 @@ struct TransactionRow {
     attachment_key: Option<String>,
     occurred_at: DateTime<Utc>,
     created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
     deleted_at: Option<DateTime<Utc>>,
     server_seq: i64,
 }
@@ -93,6 +96,7 @@ impl TryFrom<TransactionRow> for TransactionDto {
             attachment_key: r.attachment_key,
             occurred_at: r.occurred_at,
             created_at: r.created_at,
+            updated_at: r.updated_at,
             deleted_at: r.deleted_at,
             server_seq: r.server_seq,
         })
@@ -109,6 +113,7 @@ struct ExistingBankState {
 struct ExistingTxState {
     user_id: Uuid,
     deleted_at: Option<DateTime<Utc>>,
+    updated_at: DateTime<Utc>,
 }
 
 #[derive(Serialize)]
@@ -200,7 +205,7 @@ pub async fn pull(
     let fetch_limit = limit + 1;
 
     let mut bank_rows: Vec<PiggyBankRow> = sqlx::query_as(
-        "SELECT id, name, target_amount, initial_balance, currency, plan_amount, plan_frequency, cover_image_key, updated_at, deleted_at, server_seq
+        "SELECT id, name, target_amount, initial_balance, currency, plan_amount, plan_frequency, cover_image_key, created_at, updated_at, deleted_at, server_seq
          FROM piggy_banks
          WHERE user_id = $1 AND server_seq > $2
          ORDER BY server_seq ASC
@@ -213,7 +218,7 @@ pub async fn pull(
     .await?;
 
     let mut tx_rows: Vec<TransactionRow> = sqlx::query_as(
-        "SELECT id, piggy_bank_id, tx_type, amount, note, attachment_key, occurred_at, created_at, deleted_at, server_seq
+        "SELECT id, piggy_bank_id, tx_type, amount, note, attachment_key, occurred_at, created_at, updated_at, deleted_at, server_seq
          FROM transactions
          WHERE user_id = $1 AND server_seq > $2
          ORDER BY server_seq ASC
@@ -408,10 +413,16 @@ async fn apply_piggy_bank_mutation(
                 }
             }
 
+            let max_allowed_time = Utc::now() + ChronoDuration::minutes(5);
+            let effective_created_at = m
+                .client_created_at
+                .unwrap_or(effective_updated_at)
+                .min(max_allowed_time);
+
             sqlx::query(
                 "INSERT INTO piggy_banks
-                    (id, user_id, name, target_amount, initial_balance, currency, plan_amount, plan_frequency, cover_image_key, updated_at, deleted_at, server_seq)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, nextval('sync_seq'))",
+                    (id, user_id, name, target_amount, initial_balance, currency, plan_amount, plan_frequency, cover_image_key, created_at, updated_at, deleted_at, server_seq)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, nextval('sync_seq'))",
             )
             .bind(m.id)
             .bind(user_id)
@@ -422,6 +433,7 @@ async fn apply_piggy_bank_mutation(
             .bind(m.plan_amount)
             .bind(m.plan_frequency.as_str())
             .bind(clean_cover_key)
+            .bind(effective_created_at)
             .bind(effective_updated_at)
             .bind(m.deleted_at)
             .execute(&mut **db_tx)
@@ -455,8 +467,18 @@ async fn apply_transaction_mutation(
         ));
     }
 
+    let clean_note = m
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let effective_updated_at = m
+        .client_updated_at
+        .unwrap_or(m.occurred_at)
+        .min(Utc::now() + ChronoDuration::minutes(5));
+
     let existing: Option<ExistingTxState> =
-        sqlx::query_as("SELECT user_id, deleted_at FROM transactions WHERE id = $1")
+        sqlx::query_as("SELECT user_id, deleted_at, updated_at FROM transactions WHERE id = $1")
             .bind(m.id)
             .fetch_optional(&mut **db_tx)
             .await?;
@@ -466,14 +488,28 @@ async fn apply_transaction_mutation(
             "Transaction belongs to another account".to_string(),
         )),
         Some(row) => {
-            // Transactions are append-only: only soft-deletion can transition an existing record.
+            // Amount and tx_type stay immutable; only note and soft-delete tombstone can update via LWW.
             if m.deleted_at.is_some() && row.deleted_at.is_none() {
                 sqlx::query(
                     "UPDATE transactions
-                     SET deleted_at = $1, server_seq = nextval('sync_seq')
-                     WHERE id = $2 AND user_id = $3",
+                     SET deleted_at = $1, updated_at = $2, server_seq = nextval('sync_seq')
+                     WHERE id = $3 AND user_id = $4",
                 )
                 .bind(m.deleted_at)
+                .bind(effective_updated_at)
+                .bind(m.id)
+                .bind(user_id)
+                .execute(&mut **db_tx)
+                .await?;
+                Ok(MutationOutcome::Changed)
+            } else if row.deleted_at.is_none() && effective_updated_at > row.updated_at {
+                sqlx::query(
+                    "UPDATE transactions
+                     SET note = $1, updated_at = $2, server_seq = nextval('sync_seq')
+                     WHERE id = $3 AND user_id = $4",
+                )
+                .bind(clean_note)
+                .bind(effective_updated_at)
                 .bind(m.id)
                 .bind(user_id)
                 .execute(&mut **db_tx)
@@ -484,11 +520,6 @@ async fn apply_transaction_mutation(
             }
         }
         None => {
-            let clean_note = m
-                .note
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
             let clean_attachment = m
                 .attachment_key
                 .as_deref()
@@ -497,8 +528,8 @@ async fn apply_transaction_mutation(
 
             sqlx::query(
                 "INSERT INTO transactions
-                    (id, user_id, piggy_bank_id, tx_type, amount, note, attachment_key, occurred_at, deleted_at, server_seq)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, nextval('sync_seq'))",
+                    (id, user_id, piggy_bank_id, tx_type, amount, note, attachment_key, occurred_at, updated_at, deleted_at, server_seq)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, nextval('sync_seq'))",
             )
             .bind(m.id)
             .bind(user_id)
@@ -508,6 +539,7 @@ async fn apply_transaction_mutation(
             .bind(clean_note)
             .bind(clean_attachment)
             .bind(m.occurred_at)
+            .bind(effective_updated_at)
             .bind(m.deleted_at)
             .execute(&mut **db_tx)
             .await?;

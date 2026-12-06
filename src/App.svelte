@@ -1,6 +1,17 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import {
+    ArrowLeft,
+    LogOut,
+    Moon,
+    Pencil,
+    RefreshCw,
+    Settings,
+    Sun,
+    Trash2,
+    X,
+  } from "@lucide/svelte";
+  import {
     CURRENCIES,
     formatMoney,
     formatNumericInput,
@@ -36,6 +47,13 @@
     TxType,
   } from "./lib/types";
 
+  interface DangerConfirmState {
+    title: string;
+    description: string;
+    confirmLabel: string;
+    onConfirm: () => Promise<void> | void;
+  }
+
   let loading = $state(true);
   let errorBanner = $state<string | null>(null);
   let syncState = $state<"idle" | "syncing" | "offline" | "error">("idle");
@@ -44,6 +62,10 @@
   let theme = $state<"light" | "dark">("light");
   let cardLayout = $state<"compact" | "photo">("photo");
   let activeView = $state<"list" | "detail">("list");
+
+  let showSettingsDrawer = $state(false);
+  let dangerConfirm = $state<DangerConfirmState | null>(null);
+  let dangerBusy = $state(false);
 
   let userEmail = $state<string | null>(null);
   let authMode = $state<"signin" | "signup">("signin");
@@ -58,7 +80,6 @@
   let outbox = $state<OutboxMutation[]>([]);
   let selectedBankId = $state<string | null>(null);
   let goalTab = $state<"ongoing" | "achieved">("ongoing");
-  let confirmDeleteBankId = $state<string | null>(null);
   let coverUrls = $state<Record<string, string>>({});
 
   let showCreateModal = $state(false);
@@ -71,6 +92,7 @@
   let bankCoverFileInput = $state<File | null>(null);
   let bankSaving = $state(false);
   let editingBankId = $state<string | null>(null);
+  let editingBankCreatedAt = $state<string | null>(null);
   let editingCoverKey = $state<string | null>(null);
 
   let txTypeInput = $state<TxType>("deposit");
@@ -78,6 +100,9 @@
   let txNoteInput = $state("");
   let txFileInput = $state<File | null>(null);
   let txSubmitting = $state(false);
+
+  let editingTxId = $state<string | null>(null);
+  let editingTxNoteInput = $state("");
 
   let eventSource: EventSource | null = null;
   let realtimeSub: { unsubscribe: () => void } | null = null;
@@ -133,6 +158,16 @@
   function bankBalance(bank: PiggyBank): number {
     const bankTxs = transactions.filter((t) => t.piggy_bank_id === bank.id);
     return computeBalance(bank.initial_balance, bankTxs);
+  }
+
+  function formatDateTime(iso: string): string {
+    return new Date(iso).toLocaleString("id-ID", {
+      day: "numeric",
+      month: "short",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
   }
 
   function frequencyLabel(freq: PlanFrequency): string {
@@ -207,10 +242,6 @@
     localStorage.setItem("celengan_theme", next);
   }
 
-  function toggleTheme() {
-    applyTheme(theme === "light" ? "dark" : "light");
-  }
-
   function setCardLayout(next: "compact" | "photo") {
     cardLayout = next;
     localStorage.setItem("celengan_card_layout", next);
@@ -218,7 +249,7 @@
 
   function openBankDetail(bank: PiggyBank) {
     selectedBankId = bank.id;
-    confirmDeleteBankId = null;
+    editingTxId = null;
     txAmountInput = "";
     txNoteInput = "";
     txFileInput = null;
@@ -227,7 +258,7 @@
   }
 
   function backToList() {
-    confirmDeleteBankId = null;
+    editingTxId = null;
     activeView = "list";
   }
 
@@ -256,8 +287,12 @@
       plan_amount: b.plan_amount ?? 0,
       plan_frequency: b.plan_frequency ?? "none",
       cover_image_key: b.cover_image_key ?? null,
+      created_at: b.created_at ?? b.updated_at,
     }));
-    transactions = local.transactions;
+    transactions = local.transactions.map((t) => ({
+      ...t,
+      updated_at: t.updated_at ?? t.created_at,
+    }));
     outbox = local.outbox;
     lastSyncedSeq = local.lastSyncedSeq;
 
@@ -389,8 +424,13 @@
       stopLiveStreams();
     };
     const handleKeydown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && showCreateModal) {
+      if (e.key !== "Escape") return;
+      if (dangerConfirm && !dangerBusy) {
+        dangerConfirm = null;
+      } else if (showCreateModal) {
         showCreateModal = false;
+      } else if (showSettingsDrawer) {
+        showSettingsDrawer = false;
       }
     };
 
@@ -455,7 +495,7 @@
     }
   }
 
-  async function handleLogout() {
+  async function executeLogout() {
     stopLiveStreams();
     if (authClient) {
       await authClient.signOut().catch(() => {});
@@ -470,6 +510,7 @@
     authPasswordInput = "";
     authError = null;
     activeView = "list";
+    showSettingsDrawer = false;
     piggyBanks = [];
     transactions = [];
     outbox = [];
@@ -477,8 +518,22 @@
     selectedBankId = null;
   }
 
+  function requestLogoutConfirm() {
+    const pendingHint =
+      outbox.length > 0
+        ? ` Masih ada ${outbox.length} perubahan offline yang belum tersinkron ke cloud dan akan ikut terhapus dari perangkat ini.`
+        : " Data yang sudah tersinkron tetap aman di cloud dan dapat dimuat kembali saat login.";
+    dangerConfirm = {
+      title: "Keluar dari Akun?",
+      description: `Sesi untuk ${userEmail} akan ditutup dan cache lokal perangkat ini akan dibersihkan.${pendingHint}`,
+      confirmLabel: "Ya, Keluar",
+      onConfirm: executeLogout,
+    };
+  }
+
   function openNewBankModal() {
     editingBankId = null;
+    editingBankCreatedAt = null;
     editingCoverKey = null;
     bankNameInput = "";
     bankCurrencyInput = "IDR";
@@ -493,6 +548,7 @@
   function openEditBankModal(bank: PiggyBank) {
     const cur = bank.currency || "IDR";
     editingBankId = bank.id;
+    editingBankCreatedAt = bank.created_at ?? bank.updated_at;
     editingCoverKey = bank.cover_image_key ?? null;
     bankNameInput = bank.name;
     bankCurrencyInput = cur;
@@ -545,6 +601,7 @@
         }
       }
 
+      const now = new Date().toISOString();
       const bank: PiggyBank = {
         id: editingBankId ?? crypto.randomUUID(),
         name,
@@ -554,7 +611,8 @@
         plan_amount: planAmt,
         plan_frequency: planAmt > 0 ? bankPlanFrequencyInput : "none",
         cover_image_key: coverKey,
-        updated_at: new Date().toISOString(),
+        created_at: editingBankCreatedAt ?? now,
+        updated_at: now,
         deleted_at: null,
         server_seq: 0,
         pending_sync: true,
@@ -572,19 +630,27 @@
     }
   }
 
-  async function handleDeleteBank(bank: PiggyBank) {
-    const deleted: PiggyBank = {
-      ...bank,
-      updated_at: new Date().toISOString(),
-      deleted_at: new Date().toISOString(),
-      pending_sync: true,
+  function requestDeleteBankConfirm(bank: PiggyBank) {
+    dangerConfirm = {
+      title: `Hapus "${bank.name}"?`,
+      description:
+        "Celengan ini beserta seluruh riwayat transaksinya akan dihapus dari daftar aktif di semua perangkat yang tersinkron.",
+      confirmLabel: "Ya, Hapus Celengan",
+      onConfirm: async () => {
+        const now = new Date().toISOString();
+        const deleted: PiggyBank = {
+          ...bank,
+          updated_at: now,
+          deleted_at: now,
+          pending_sync: true,
+        };
+        await savePiggyBankLocal(deleted);
+        activeView = "list";
+        selectedBankId = null;
+        await refreshFromLocal();
+        await syncNow();
+      },
     };
-    await savePiggyBankLocal(deleted);
-    confirmDeleteBankId = null;
-    activeView = "list";
-    selectedBankId = null;
-    await refreshFromLocal();
-    await syncNow();
   }
 
   async function recordTransaction(
@@ -616,6 +682,7 @@
         attachment_key: attachmentKey,
         occurred_at: now,
         created_at: now,
+        updated_at: now,
         deleted_at: null,
         server_seq: 0,
         pending_sync: true,
@@ -663,15 +730,59 @@
     );
   }
 
-  async function handleDeleteTransaction(item: TransactionItem) {
-    const deleted: TransactionItem = {
+  function startEditTransactionNote(item: TransactionItem) {
+    editingTxId = item.id;
+    editingTxNoteInput = item.note ?? "";
+  }
+
+  async function saveTransactionNote(item: TransactionItem) {
+    const clean = editingTxNoteInput.trim();
+    const updated: TransactionItem = {
       ...item,
-      deleted_at: new Date().toISOString(),
+      note: clean || null,
+      updated_at: new Date().toISOString(),
       pending_sync: true,
     };
-    await saveTransactionLocal(deleted);
+    await saveTransactionLocal(updated);
+    editingTxId = null;
     await refreshFromLocal();
     await syncNow();
+  }
+
+  function requestDeleteTransactionConfirm(item: TransactionItem, currency: string) {
+    const sign = item.tx_type === "deposit" ? "+" : "-";
+    const formatted = `${sign}${formatMoney(item.amount, currency)}`;
+    dangerConfirm = {
+      title: "Hapus Transaksi?",
+      description: `Transaksi ${formatted}${item.note ? ` (${item.note})` : ""} akan dihapus dan saldo celengan akan dihitung ulang.`,
+      confirmLabel: "Ya, Hapus Transaksi",
+      onConfirm: async () => {
+        const now = new Date().toISOString();
+        const deleted: TransactionItem = {
+          ...item,
+          updated_at: now,
+          deleted_at: now,
+          pending_sync: true,
+        };
+        await saveTransactionLocal(deleted);
+        if (editingTxId === item.id) {
+          editingTxId = null;
+        }
+        await refreshFromLocal();
+        await syncNow();
+      },
+    };
+  }
+
+  async function handleConfirmDanger() {
+    if (!dangerConfirm || dangerBusy) return;
+    dangerBusy = true;
+    try {
+      await dangerConfirm.onConfirm();
+      dangerConfirm = null;
+    } finally {
+      dangerBusy = false;
+    }
   }
 
   async function handleOpenAttachment(key: string) {
@@ -701,14 +812,6 @@
       </div>
 
       <div class="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          onclick={() => toggleTheme()}
-          class="min-h-[44px] rounded-full border border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] px-4 py-2 text-sm font-medium text-[var(--btn-outline-text)] hover:bg-[var(--surface-card)]"
-        >
-          {theme === "light" ? "Mode Gelap" : "Mode Terang"}
-        </button>
-
         {#if userEmail}
           <span
             class="inline-flex min-h-[44px] items-center gap-2 rounded-full border border-[var(--surface-plate)] bg-[var(--surface-card)] px-4 py-2 text-xs font-medium text-[var(--text-graphite)]"
@@ -736,19 +839,24 @@
             type="button"
             onclick={() => syncNow()}
             disabled={!online || syncState === "syncing"}
-            class="min-h-[44px] rounded-full border border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] px-4 py-2 text-sm font-medium text-[var(--btn-outline-text)] hover:bg-[var(--surface-card)] disabled:opacity-50"
+            aria-label="Sinkronkan sekarang"
+            title="Sinkronkan sekarang"
+            class="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-full border border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] px-3.5 text-sm font-medium text-[var(--btn-outline-text)] hover:bg-[var(--surface-card)] disabled:opacity-50"
           >
-            Sinkronkan
-          </button>
-
-          <button
-            type="button"
-            onclick={() => handleLogout()}
-            class="min-h-[44px] rounded-full border border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] px-4 py-2 text-sm font-medium text-[var(--btn-outline-text)] hover:bg-[var(--surface-card)]"
-          >
-            Keluar ({userEmail})
+            <RefreshCw size={17} aria-hidden="true" class={syncState === "syncing" ? "animate-spin" : ""} />
           </button>
         {/if}
+
+        <button
+          type="button"
+          onclick={() => (showSettingsDrawer = true)}
+          aria-label="Buka Pengaturan"
+          title="Pengaturan"
+          class="min-h-[44px] min-w-[44px] inline-flex items-center justify-center gap-2 rounded-full border border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] px-4 text-sm font-medium text-[var(--btn-outline-text)] hover:bg-[var(--surface-card)]"
+        >
+          <Settings size={17} aria-hidden="true" />
+          <span class="hidden sm:inline">Pengaturan</span>
+        </button>
       </div>
     </div>
   </header>
@@ -970,33 +1078,6 @@
               Tercapai ({achievedBanks.length})
             </button>
           </div>
-
-          <div
-            class="inline-flex rounded-full border border-[var(--surface-plate)] bg-[var(--surface-card)] p-1"
-            role="group"
-            aria-label="Tema tampilan kartu"
-          >
-            <button
-              type="button"
-              onclick={() => setCardLayout("photo")}
-              aria-pressed={cardLayout === "photo"}
-              class="min-h-[44px] rounded-full px-4 text-xs font-medium {cardLayout === 'photo'
-                ? 'bg-[var(--surface-elevated)] text-[var(--text-ink)] shadow-sm'
-                : 'text-[var(--text-smoke)] hover:text-[var(--text-ink)]'}"
-            >
-              Foto Besar
-            </button>
-            <button
-              type="button"
-              onclick={() => setCardLayout("compact")}
-              aria-pressed={cardLayout === "compact"}
-              class="min-h-[44px] rounded-full px-4 text-xs font-medium {cardLayout === 'compact'
-                ? 'bg-[var(--surface-elevated)] text-[var(--text-ink)] shadow-sm'
-                : 'text-[var(--text-smoke)] hover:text-[var(--text-ink)]'}"
-            >
-              Compact
-            </button>
-          </div>
         </div>
 
         {#if visibleBanks.length === 0}
@@ -1122,53 +1203,41 @@
       {@const selProg = getProgressStyle(selBal, selectedBank.target_amount)}
       {@const selGoal = estimateGoal(selectedBank, selBal)}
 
-      <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
+      <div class="mb-5 flex items-center justify-between gap-3">
         <button
           type="button"
           onclick={() => backToList()}
-          class="min-h-[44px] rounded-full border border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] px-4 py-2 text-sm font-medium text-[var(--btn-outline-text)] hover:bg-[var(--surface-card)]"
+          class="min-h-[44px] inline-flex items-center gap-2 rounded-full border border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] px-4 py-2 text-sm font-medium text-[var(--btn-outline-text)] hover:bg-[var(--surface-card)]"
         >
-          ← Kembali ke Daftar
+          <ArrowLeft size={16} aria-hidden="true" />
+          <span>Kembali ke Daftar</span>
         </button>
 
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="flex items-center gap-2">
           <button
             type="button"
             onclick={() => openEditBankModal(selectedBank)}
-            class="min-h-[44px] rounded-full border border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] px-4 py-2 text-sm font-medium text-[var(--btn-outline-text)] hover:bg-[var(--surface-card)]"
+            aria-label="Ubah celengan"
+            title="Ubah celengan"
+            class="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-full border border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] text-[var(--btn-outline-text)] hover:bg-[var(--surface-card)]"
           >
-            Ubah Celengan
+            <Pencil size={17} aria-hidden="true" />
           </button>
 
-          {#if confirmDeleteBankId === selectedBank.id}
-            <button
-              type="button"
-              onclick={() => handleDeleteBank(selectedBank)}
-              class="min-h-[44px] rounded-full bg-[var(--semantic-withdrawal)] px-4 py-2 text-sm font-medium text-white"
-            >
-              Ya, Hapus
-            </button>
-            <button
-              type="button"
-              onclick={() => (confirmDeleteBankId = null)}
-              class="min-h-[44px] rounded-full border border-[var(--btn-outline-border)] px-4 py-2 text-sm text-[var(--text-smoke)]"
-            >
-              Batal
-            </button>
-          {:else}
-            <button
-              type="button"
-              onclick={() => (confirmDeleteBankId = selectedBank.id)}
-              class="min-h-[44px] rounded-full border border-[var(--surface-plate)] px-4 py-2 text-sm font-medium text-[var(--semantic-withdrawal)] hover:bg-[var(--semantic-alert-bg)]"
-            >
-              Hapus Celengan
-            </button>
-          {/if}
+          <button
+            type="button"
+            onclick={() => requestDeleteBankConfirm(selectedBank)}
+            aria-label="Hapus celengan"
+            title="Hapus celengan"
+            class="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-full border border-[var(--surface-plate)] bg-[var(--btn-outline-bg)] text-[var(--semantic-withdrawal)] hover:bg-[var(--semantic-alert-bg)]"
+          >
+            <Trash2 size={17} aria-hidden="true" />
+          </button>
         </div>
       </div>
 
       <div class="grid grid-cols-1 gap-6 lg:grid-cols-12">
-        <!-- Left Detail Column: Goal Banner & Progress -->
+        <!-- Left Detail Column: Goal Banner, Creation Metadata & Progress -->
         <section class="lg:col-span-5 space-y-4">
           <div
             class="rounded-[24px] border border-[var(--surface-plate)] bg-[var(--surface-elevated)] overflow-hidden"
@@ -1229,6 +1298,11 @@
                   Saldo negatif akibat penarikan melebihi dana tercatat.
                 </p>
               {/if}
+
+              <div class="pt-3 border-t border-[var(--surface-plate)] text-xs text-[var(--text-smoke)] space-y-1">
+                <p>Dibuat pada: {formatDateTime(selectedBank.created_at || selectedBank.updated_at)}</p>
+                <p class="tabular-nums">Saldo awal: {formatMoney(selectedBank.initial_balance, cur)}</p>
+              </div>
 
               {#if selectedBank.plan_amount > 0 && !selGoal.isAchieved}
                 <button
@@ -1356,49 +1430,105 @@
             {:else}
               <ul class="mt-3 divide-y divide-[var(--surface-plate)]">
                 {#each selectedTransactions as item (item.id)}
-                  <li class="flex flex-wrap items-center justify-between gap-2 py-3.5">
-                    <div>
-                      <div class="flex items-center gap-2">
-                        <span
-                          class="font-medium tabular-nums {item.tx_type === 'deposit'
-                            ? 'text-[var(--semantic-deposit)]'
-                            : 'text-[var(--semantic-withdrawal)]'}"
-                        >
-                          {item.tx_type === "deposit" ? "+" : "-"}
-                          {formatMoney(item.amount, cur)}
-                        </span>
-                        {#if item.pending_sync}
-                          <span class="rounded-full border border-[var(--surface-plate)] bg-[var(--surface-elevated)] px-2.5 py-0.5 text-xs text-[var(--text-smoke)]">
-                            Menunggu sync
+                  <li class="py-3.5 space-y-2">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <div class="min-w-0 flex-1">
+                        <div class="flex items-center gap-2">
+                          <span
+                            class="font-medium tabular-nums {item.tx_type === 'deposit'
+                              ? 'text-[var(--semantic-deposit)]'
+                              : 'text-[var(--semantic-withdrawal)]'}"
+                          >
+                            {item.tx_type === "deposit" ? "+" : "-"}
+                            {formatMoney(item.amount, cur)}
                           </span>
-                        {/if}
-                      </div>
-                      {#if item.note}
-                        <p class="text-sm text-[var(--text-ink)]">{item.note}</p>
-                      {/if}
-                      <p class="text-xs text-[var(--text-smoke)]">
-                        {new Date(item.occurred_at).toLocaleString("id-ID")}
-                      </p>
-                    </div>
+                          {#if item.pending_sync}
+                            <span class="rounded-full border border-[var(--surface-plate)] bg-[var(--surface-elevated)] px-2.5 py-0.5 text-xs text-[var(--text-smoke)]">
+                              Menunggu sync
+                            </span>
+                          {/if}
+                        </div>
 
-                    <div class="flex items-center gap-2">
-                      {#if item.attachment_key}
+                        {#if editingTxId !== item.id}
+                          {#if item.note}
+                            <p class="text-sm text-[var(--text-ink)]">{item.note}</p>
+                          {:else}
+                            <p class="text-xs text-[var(--text-smoke)]">Tanpa catatan</p>
+                          {/if}
+                        {/if}
+
+                        <p class="text-xs text-[var(--text-smoke)]">
+                          {formatDateTime(item.occurred_at)}
+                        </p>
+                      </div>
+
+                      <div class="flex items-center gap-1.5">
+                        {#if item.attachment_key}
+                          <button
+                            type="button"
+                            onclick={() => handleOpenAttachment(item.attachment_key!)}
+                            class="min-h-[44px] rounded-full border border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] px-3.5 text-xs font-medium text-[var(--btn-outline-text)]"
+                          >
+                            Lihat Bukti
+                          </button>
+                        {/if}
+
                         <button
                           type="button"
-                          onclick={() => handleOpenAttachment(item.attachment_key!)}
-                          class="min-h-[44px] rounded-full border border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] px-3.5 text-xs font-medium text-[var(--btn-outline-text)]"
+                          onclick={() => startEditTransactionNote(item)}
+                          aria-label="Edit catatan transaksi"
+                          title="Edit catatan transaksi"
+                          class="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-full border border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] text-[var(--btn-outline-text)] hover:bg-[var(--surface-elevated)]"
                         >
-                          Lihat Bukti
+                          <Pencil size={15} aria-hidden="true" />
                         </button>
-                      {/if}
-                      <button
-                        type="button"
-                        onclick={() => handleDeleteTransaction(item)}
-                        class="min-h-[44px] rounded-full px-3 text-xs font-medium text-[var(--semantic-withdrawal)] hover:bg-[var(--semantic-alert-bg)]"
-                      >
-                        Hapus
-                      </button>
+
+                        <button
+                          type="button"
+                          onclick={() => requestDeleteTransactionConfirm(item, cur)}
+                          aria-label="Hapus transaksi"
+                          title="Hapus transaksi"
+                          class="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-full text-[var(--semantic-withdrawal)] hover:bg-[var(--semantic-alert-bg)]"
+                        >
+                          <Trash2 size={15} aria-hidden="true" />
+                        </button>
+                      </div>
                     </div>
+
+                    {#if editingTxId === item.id}
+                      <form
+                        onsubmit={(e) => {
+                          e.preventDefault();
+                          saveTransactionNote(item);
+                        }}
+                        class="flex flex-wrap items-center gap-2 pt-1"
+                      >
+                        <label for={`edit-note-${item.id}`} class="sr-only">
+                          Catatan transaksi
+                        </label>
+                        <input
+                          id={`edit-note-${item.id}`}
+                          type="text"
+                          maxlength="250"
+                          bind:value={editingTxNoteInput}
+                          placeholder="Tulis catatan transaksi..."
+                          class="min-h-[44px] flex-1 min-w-[180px] rounded-lg border border-[var(--surface-plate)] bg-[var(--surface-canvas)] px-3 py-2 text-sm text-[var(--text-ink)]"
+                        />
+                        <button
+                          type="submit"
+                          class="min-h-[44px] rounded-full bg-[var(--btn-primary-bg)] px-4 text-xs font-medium text-[var(--btn-primary-text)]"
+                        >
+                          Simpan Catatan
+                        </button>
+                        <button
+                          type="button"
+                          onclick={() => (editingTxId = null)}
+                          class="min-h-[44px] rounded-full border border-[var(--btn-outline-border)] px-4 text-xs text-[var(--text-smoke)]"
+                        >
+                          Batal
+                        </button>
+                      </form>
+                    {/if}
                   </li>
                 {/each}
               </ul>
@@ -1414,6 +1544,127 @@
   </footer>
 </div>
 
+<!-- Settings Drawer -->
+{#if showSettingsDrawer}
+  <div class="fixed inset-0 z-40 flex justify-end bg-black/50" role="presentation">
+    <button
+      type="button"
+      aria-label="Tutup panel pengaturan"
+      onclick={() => (showSettingsDrawer = false)}
+      class="flex-1 cursor-default bg-transparent"
+    ></button>
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="drawer-title"
+      class="w-full max-w-sm h-full overflow-y-auto border-l border-[var(--surface-plate)] bg-[var(--surface-elevated)] p-6 flex flex-col justify-between gap-6"
+      style="box-shadow: var(--shadow-subtle);"
+    >
+      <div class="space-y-6">
+        <div class="flex items-center justify-between pb-4 border-b border-[var(--surface-plate)]">
+          <h2 id="drawer-title" class="display-whisper text-2xl text-[var(--text-ink)]">
+            Pengaturan
+          </h2>
+          <button
+            type="button"
+            onclick={() => (showSettingsDrawer = false)}
+            aria-label="Tutup Pengaturan"
+            class="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-full border border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] text-[var(--text-ink)] hover:bg-[var(--surface-card)]"
+          >
+            <X size={18} aria-hidden="true" />
+          </button>
+        </div>
+
+        <div class="space-y-2.5">
+          <p class="text-xs font-medium text-[var(--text-smoke)]">Tema Tampilan</p>
+          <div class="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onclick={() => applyTheme("light")}
+              aria-pressed={theme === "light"}
+              class="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-full border px-4 text-sm font-medium {theme === 'light'
+                ? 'border-transparent bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)]'
+                : 'border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] text-[var(--btn-outline-text)]'}"
+            >
+              <Sun size={16} aria-hidden="true" />
+              <span>Terang</span>
+            </button>
+            <button
+              type="button"
+              onclick={() => applyTheme("dark")}
+              aria-pressed={theme === "dark"}
+              class="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-full border px-4 text-sm font-medium {theme === 'dark'
+                ? 'border-transparent bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)]'
+                : 'border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] text-[var(--btn-outline-text)]'}"
+            >
+              <Moon size={16} aria-hidden="true" />
+              <span>Gelap</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="space-y-2.5">
+          <p class="text-xs font-medium text-[var(--text-smoke)]">Tema Kartu Celengan</p>
+          <div class="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onclick={() => setCardLayout("photo")}
+              aria-pressed={cardLayout === "photo"}
+              class="min-h-[44px] rounded-full border px-4 text-sm font-medium {cardLayout === 'photo'
+                ? 'border-transparent bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)]'
+                : 'border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] text-[var(--btn-outline-text)]'}"
+            >
+              Foto Besar
+            </button>
+            <button
+              type="button"
+              onclick={() => setCardLayout("compact")}
+              aria-pressed={cardLayout === "compact"}
+              class="min-h-[44px] rounded-full border px-4 text-sm font-medium {cardLayout === 'compact'
+                ? 'border-transparent bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)]'
+                : 'border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] text-[var(--btn-outline-text)]'}"
+            >
+              Compact
+            </button>
+          </div>
+        </div>
+
+        {#if userEmail}
+          <div class="rounded-[16px] bg-[var(--surface-card)] p-4 space-y-3">
+            <div>
+              <p class="text-xs text-[var(--text-smoke)]">Akun aktif</p>
+              <p class="mt-0.5 text-sm font-medium text-[var(--text-ink)] break-all">{userEmail}</p>
+            </div>
+            <button
+              type="button"
+              onclick={() => syncNow()}
+              disabled={!online || syncState === "syncing"}
+              class="min-h-[44px] w-full inline-flex items-center justify-center gap-2 rounded-full border border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] px-4 text-sm font-medium text-[var(--btn-outline-text)] disabled:opacity-50"
+            >
+              <RefreshCw size={15} aria-hidden="true" />
+              <span>Sinkronkan Sekarang</span>
+            </button>
+          </div>
+        {/if}
+      </div>
+
+      {#if userEmail}
+        <div class="pt-4 border-t border-[var(--surface-plate)]">
+          <button
+            type="button"
+            onclick={() => requestLogoutConfirm()}
+            class="min-h-[44px] w-full inline-flex items-center justify-center gap-2 rounded-full border border-[var(--semantic-withdrawal)] px-4 py-2.5 text-sm font-medium text-[var(--semantic-withdrawal)] hover:bg-[var(--semantic-alert-bg)]"
+          >
+            <LogOut size={16} aria-hidden="true" />
+            <span>Keluar dari Akun</span>
+          </button>
+        </div>
+      {/if}
+    </div>
+  </div>
+{/if}
+
+<!-- Create / Edit Piggy Bank Modal -->
 {#if showCreateModal}
   <div
     class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
@@ -1433,9 +1684,9 @@
           type="button"
           onclick={() => (showCreateModal = false)}
           aria-label="Tutup dialog"
-          class="min-h-[44px] rounded-full px-3.5 text-sm font-medium text-[var(--text-smoke)] hover:bg-[var(--surface-card)]"
+          class="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-full text-[var(--text-smoke)] hover:bg-[var(--surface-card)]"
         >
-          Tutup
+          <X size={18} aria-hidden="true" />
         </button>
       </div>
 
@@ -1589,6 +1840,47 @@
           </button>
         </div>
       </form>
+    </div>
+  </div>
+{/if}
+
+<!-- Dangerous Action Confirmation Modal -->
+{#if dangerConfirm}
+  <div
+    class="fixed inset-0 z-[60] flex items-center justify-center bg-black/55 p-4"
+    role="alertdialog"
+    aria-modal="true"
+    aria-labelledby="danger-title"
+    aria-describedby="danger-desc"
+  >
+    <div
+      class="w-full max-w-sm rounded-[24px] border border-[var(--surface-plate)] bg-[var(--surface-elevated)] p-6 space-y-4"
+      style="box-shadow: var(--shadow-subtle);"
+    >
+      <h2 id="danger-title" class="text-lg font-semibold text-[var(--text-ink)]">
+        {dangerConfirm.title}
+      </h2>
+      <p id="danger-desc" class="text-sm text-[var(--text-smoke)]">
+        {dangerConfirm.description}
+      </p>
+      <div class="flex justify-end gap-2 pt-2">
+        <button
+          type="button"
+          disabled={dangerBusy}
+          onclick={() => (dangerConfirm = null)}
+          class="min-h-[44px] rounded-full border border-[var(--btn-outline-border)] bg-[var(--btn-outline-bg)] px-5 py-2 text-sm font-medium text-[var(--btn-outline-text)] disabled:opacity-50"
+        >
+          Batal
+        </button>
+        <button
+          type="button"
+          disabled={dangerBusy}
+          onclick={() => handleConfirmDanger()}
+          class="min-h-[44px] rounded-full bg-[#b91c1c] px-5 py-2 text-sm font-medium text-white hover:bg-[#991b1b] disabled:opacity-50"
+        >
+          {dangerBusy ? "Memproses..." : dangerConfirm.confirmLabel}
+        </button>
+      </div>
     </div>
   </div>
 {/if}
