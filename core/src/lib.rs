@@ -1,0 +1,1276 @@
+uniffi::setup_scaffolding!();
+
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use shared::{PlanFrequency, SyncPullResponse, TxType};
+use uuid::Uuid;
+
+const DEFAULT_API_URL: &str = "http://38.102.126.42:10164";
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+#[uniffi(flat_error)]
+pub enum CoreError {
+    #[error("database error: {message}")]
+    Database { message: String },
+    #[error("network error: {message}")]
+    Network { message: String },
+    #[error("not signed in")]
+    NotSignedIn,
+    #[error("server said: {message}")]
+    Server { message: String },
+    #[error("invalid input: {message}")]
+    InvalidInput { message: String },
+}
+
+type Result<T> = std::result::Result<T, CoreError>;
+
+fn db_err(err: rusqlite::Error) -> CoreError {
+    CoreError::Database {
+        message: err.to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum TxKind {
+    Deposit,
+    Withdrawal,
+}
+
+impl TxKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            TxKind::Deposit => "deposit",
+            TxKind::Withdrawal => "withdrawal",
+        }
+    }
+
+    fn from_str(value: &str) -> Self {
+        match value {
+            "withdrawal" => TxKind::Withdrawal,
+            _ => TxKind::Deposit,
+        }
+    }
+
+    fn signed(self, amount: i64) -> i64 {
+        match self {
+            TxKind::Deposit => amount,
+            TxKind::Withdrawal => -amount,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PlanKind {
+    None,
+    Daily,
+    Weekly,
+    Monthly,
+}
+
+impl PlanKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            PlanKind::None => "none",
+            PlanKind::Daily => "daily",
+            PlanKind::Weekly => "weekly",
+            PlanKind::Monthly => "monthly",
+        }
+    }
+
+    fn from_str(value: &str) -> Self {
+        match value {
+            "daily" => PlanKind::Daily,
+            "weekly" => PlanKind::Weekly,
+            "monthly" => PlanKind::Monthly,
+            _ => PlanKind::None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct Bank {
+    pub id: String,
+    pub name: String,
+    pub target_amount: i64,
+    pub initial_balance: i64,
+    pub currency: String,
+    pub plan_amount: i64,
+    pub plan_frequency: PlanKind,
+    pub cover_image_key: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub deleted_at: Option<String>,
+    pub server_seq: i64,
+    pub pending_sync: bool,
+    pub balance: i64,
+    pub tx_count: i64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct Tx {
+    pub id: String,
+    pub piggy_bank_id: String,
+    pub kind: TxKind,
+    pub amount: i64,
+    pub note: Option<String>,
+    pub occurred_at: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub deleted_at: Option<String>,
+    pub server_seq: i64,
+    pub pending_sync: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct Account {
+    pub email: String,
+    pub token_hint: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SyncReport {
+    pub pushed: u32,
+    pub pulled: u32,
+    pub pending: u32,
+    pub latest_seq: i64,
+    pub rejected: Vec<String>,
+}
+
+struct Store {
+    conn: Connection,
+}
+
+fn now_iso() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn parse_iso(value: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+impl Store {
+    fn open(path: &str) -> Result<Self> {
+        if let Some(parent) = Path::new(path).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(path).map_err(db_err)?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            CREATE TABLE IF NOT EXISTS piggy_banks (
+              id TEXT PRIMARY KEY NOT NULL,
+              name TEXT NOT NULL,
+              target_amount INTEGER NOT NULL,
+              initial_balance INTEGER NOT NULL,
+              currency TEXT NOT NULL DEFAULT 'IDR',
+              plan_amount INTEGER NOT NULL DEFAULT 0,
+              plan_frequency TEXT NOT NULL DEFAULT 'none',
+              cover_image_key TEXT NULL,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              deleted_at TEXT NULL,
+              server_seq INTEGER NOT NULL DEFAULT 0,
+              pending_sync INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS transactions (
+              id TEXT PRIMARY KEY NOT NULL,
+              piggy_bank_id TEXT NOT NULL,
+              tx_type TEXT NOT NULL,
+              amount INTEGER NOT NULL,
+              note TEXT NULL,
+              attachment_key TEXT NULL,
+              occurred_at TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              deleted_at TEXT NULL,
+              server_seq INTEGER NOT NULL DEFAULT 0,
+              pending_sync INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS outbox (
+              id TEXT PRIMARY KEY NOT NULL,
+              entity TEXT NOT NULL,
+              payload_json TEXT NOT NULL,
+              queued_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS meta (
+              key TEXT PRIMARY KEY NOT NULL,
+              value_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_tx_bank ON transactions (piggy_bank_id);
+            ",
+        )
+        .map_err(db_err)?;
+        Ok(Self { conn })
+    }
+
+    fn get_meta(&self, key: &str) -> Option<String> {
+        self.conn
+            .query_row("SELECT value_json FROM meta WHERE key = ?1", [key], |row| {
+                row.get::<_, String>(0)
+            })
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|value| value.as_str().map(|s| s.to_string()))
+    }
+
+    fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        let encoded = serde_json::to_string(&Value::String(value.to_string()))
+            .map_err(|err| CoreError::Database { message: err.to_string() })?;
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO meta (key, value_json) VALUES (?1, ?2)",
+                params![key, encoded],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    fn clear_meta(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM meta", []).map_err(db_err)?;
+        Ok(())
+    }
+
+    fn last_seq(&self) -> i64 {
+        self.get_meta("last_synced_seq")
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0)
+    }
+
+    fn set_last_seq(&self, seq: i64) -> Result<()> {
+        self.set_meta("last_synced_seq", &seq.to_string())
+    }
+
+    fn upsert_bank_row(&self, row: &BankRow, pending: bool) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO piggy_banks
+                 (id, name, target_amount, initial_balance, currency, plan_amount, plan_frequency,
+                  cover_image_key, created_at, updated_at, deleted_at, server_seq, pending_sync)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    row.id,
+                    row.name,
+                    row.target_amount,
+                    row.initial_balance,
+                    row.currency,
+                    row.plan_amount,
+                    row.plan_frequency,
+                    row.cover_image_key,
+                    row.created_at,
+                    row.updated_at,
+                    row.deleted_at,
+                    row.server_seq,
+                    if pending { 1 } else { 0 },
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    fn upsert_tx_row(&self, row: &TxRow, pending: bool) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO transactions
+                 (id, piggy_bank_id, tx_type, amount, note, attachment_key, occurred_at, created_at,
+                  updated_at, deleted_at, server_seq, pending_sync)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    row.id,
+                    row.piggy_bank_id,
+                    row.tx_type,
+                    row.amount,
+                    row.note,
+                    row.attachment_key,
+                    row.occurred_at,
+                    row.created_at,
+                    row.updated_at,
+                    row.deleted_at,
+                    row.server_seq,
+                    if pending { 1 } else { 0 },
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    fn enqueue(&self, outbox_id: &str, entity: &str, payload: Value) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO outbox (id, entity, payload_json, queued_at) VALUES (?1, ?2, ?3, ?4)",
+                params![outbox_id, entity, payload.to_string(), now_iso()],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    fn banks(&self) -> Result<Vec<Bank>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT b.id, b.name, b.target_amount, b.initial_balance, b.currency, b.plan_amount,
+                        b.plan_frequency, b.cover_image_key, b.created_at, b.updated_at, b.deleted_at,
+                        b.server_seq, b.pending_sync,
+                        b.initial_balance + COALESCE((
+                          SELECT SUM(CASE WHEN t.tx_type = 'deposit' THEN t.amount ELSE -t.amount END)
+                          FROM transactions t
+                          WHERE t.piggy_bank_id = b.id AND t.deleted_at IS NULL
+                        ), 0) AS balance,
+                        COALESCE((
+                          SELECT COUNT(*) FROM transactions t
+                          WHERE t.piggy_bank_id = b.id AND t.deleted_at IS NULL
+                        ), 0) AS tx_count
+                 FROM piggy_banks b
+                 WHERE b.deleted_at IS NULL
+                 ORDER BY b.created_at DESC",
+            )
+            .map_err(db_err)?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(Bank {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    target_amount: row.get(2)?,
+                    initial_balance: row.get(3)?,
+                    currency: row.get(4)?,
+                    plan_amount: row.get(5)?,
+                    plan_frequency: PlanKind::from_str(&row.get::<_, String>(6)?),
+                    cover_image_key: row.get(7)?,
+                    created_at: row.get(8)?,
+                    updated_at: row.get(9)?,
+                    deleted_at: row.get(10)?,
+                    server_seq: row.get(11)?,
+                    pending_sync: row.get::<_, i64>(12)? != 0,
+                    balance: row.get(13)?,
+                    tx_count: row.get(14)?,
+                })
+            })
+            .map_err(db_err)?;
+
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)
+    }
+
+    fn transactions(&self) -> Result<Vec<Tx>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, piggy_bank_id, tx_type, amount, note, occurred_at, created_at, updated_at,
+                        deleted_at, server_seq, pending_sync
+                 FROM transactions
+                 WHERE deleted_at IS NULL
+                 ORDER BY occurred_at DESC",
+            )
+            .map_err(db_err)?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(Tx {
+                    id: row.get(0)?,
+                    piggy_bank_id: row.get(1)?,
+                    kind: TxKind::from_str(&row.get::<_, String>(2)?),
+                    amount: row.get(3)?,
+                    note: row.get(4)?,
+                    occurred_at: row.get(5)?,
+                    created_at: row.get(6)?,
+                    updated_at: row.get(7)?,
+                    deleted_at: row.get(8)?,
+                    server_seq: row.get(9)?,
+                    pending_sync: row.get::<_, i64>(10)? != 0,
+                })
+            })
+            .map_err(db_err)?;
+
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)
+    }
+
+    fn pending(&self) -> u32 {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get::<_, i64>(0))
+            .unwrap_or(0) as u32
+    }
+
+    fn find_bank(&self, id: &str) -> Option<BankRow> {
+        self.conn
+            .query_row(
+                "SELECT id, name, target_amount, initial_balance, currency, plan_amount, plan_frequency,
+                        cover_image_key, created_at, updated_at, deleted_at, server_seq
+                 FROM piggy_banks WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok(BankRow {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        target_amount: row.get(2)?,
+                        initial_balance: row.get(3)?,
+                        currency: row.get(4)?,
+                        plan_amount: row.get(5)?,
+                        plan_frequency: row.get(6)?,
+                        cover_image_key: row.get(7)?,
+                        created_at: row.get(8)?,
+                        updated_at: row.get(9)?,
+                        deleted_at: row.get(10)?,
+                        server_seq: row.get(11)?,
+                    })
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    fn find_tx(&self, id: &str) -> Option<TxRow> {
+        self.conn
+            .query_row(
+                "SELECT id, piggy_bank_id, tx_type, amount, note, attachment_key, occurred_at,
+                        created_at, updated_at, deleted_at, server_seq
+                 FROM transactions WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok(TxRow {
+                        id: row.get(0)?,
+                        piggy_bank_id: row.get(1)?,
+                        tx_type: row.get(2)?,
+                        amount: row.get(3)?,
+                        note: row.get(4)?,
+                        attachment_key: row.get(5)?,
+                        occurred_at: row.get(6)?,
+                        created_at: row.get(7)?,
+                        updated_at: row.get(8)?,
+                        deleted_at: row.get(9)?,
+                        server_seq: row.get(10)?,
+                    })
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    fn outbox_rows(&self) -> Result<Vec<(String, String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, entity, payload_json FROM outbox ORDER BY queued_at ASC")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(db_err)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)
+    }
+
+    fn clear_outbox(&self, accepted_banks: &[String], accepted_txs: &[String]) -> Result<()> {
+        for id in accepted_banks {
+            self.conn
+                .execute("DELETE FROM outbox WHERE id = ?1", [format!("pb:{id}")])
+                .map_err(db_err)?;
+            self.conn
+                .execute(
+                    "UPDATE piggy_banks SET pending_sync = 0 WHERE id = ?1",
+                    [id],
+                )
+                .map_err(db_err)?;
+        }
+        for id in accepted_txs {
+            self.conn
+                .execute("DELETE FROM outbox WHERE id = ?1", [format!("tx:{id}")])
+                .map_err(db_err)?;
+            self.conn
+                .execute(
+                    "UPDATE transactions SET pending_sync = 0 WHERE id = ?1",
+                    [id],
+                )
+                .map_err(db_err)?;
+        }
+        Ok(())
+    }
+
+    fn clear_all(&self) -> Result<()> {
+        self.conn
+            .execute_batch(
+                "DELETE FROM piggy_banks; DELETE FROM transactions; DELETE FROM outbox; DELETE FROM meta;",
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BankRow {
+    id: String,
+    name: String,
+    target_amount: i64,
+    initial_balance: i64,
+    currency: String,
+    plan_amount: i64,
+    plan_frequency: String,
+    cover_image_key: Option<String>,
+    created_at: String,
+    updated_at: String,
+    deleted_at: Option<String>,
+    server_seq: i64,
+}
+
+#[derive(Debug, Clone)]
+struct TxRow {
+    id: String,
+    piggy_bank_id: String,
+    tx_type: String,
+    amount: i64,
+    note: Option<String>,
+    attachment_key: Option<String>,
+    occurred_at: String,
+    created_at: String,
+    updated_at: String,
+    deleted_at: Option<String>,
+    server_seq: i64,
+}
+
+fn bank_payload(row: &BankRow) -> Value {
+    json!({
+        "id": row.id,
+        "name": row.name,
+        "target_amount": row.target_amount,
+        "initial_balance": row.initial_balance,
+        "currency": row.currency,
+        "plan_amount": row.plan_amount,
+        "plan_frequency": row.plan_frequency,
+        "cover_image_key": row.cover_image_key,
+        "client_created_at": row.created_at,
+        "client_updated_at": row.updated_at,
+        "deleted_at": row.deleted_at,
+    })
+}
+
+fn tx_payload(row: &TxRow) -> Value {
+    json!({
+        "id": row.id,
+        "piggy_bank_id": row.piggy_bank_id,
+        "tx_type": row.tx_type,
+        "amount": row.amount,
+        "note": row.note,
+        "attachment_key": row.attachment_key,
+        "occurred_at": row.occurred_at,
+        "client_updated_at": row.updated_at,
+        "deleted_at": row.deleted_at,
+    })
+}
+
+struct Session {
+    email: String,
+    token: String,
+}
+
+#[derive(uniffi::Object)]
+pub struct CelenganCore {
+    store: Mutex<Store>,
+    http: reqwest::Client,
+    api_url: Mutex<String>,
+    auth_url: String,
+    session: Mutex<Option<Session>>,
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl CelenganCore {
+    #[uniffi::constructor]
+    pub fn new(db_path: String, api_url: String, auth_url: String) -> Result<Arc<Self>> {
+        let store = Store::open(&db_path)?;
+        let api_url = if api_url.trim().is_empty() {
+            DEFAULT_API_URL.to_string()
+        } else {
+            api_url
+        };
+        let http = reqwest::Client::builder()
+            .cookie_store(true)
+            .timeout(Duration::from_secs(20))
+            .build()
+            .map_err(|err| CoreError::Network {
+                message: err.to_string(),
+            })?;
+
+        let stored_api = store.get_meta("api_url").unwrap_or(api_url);
+        let session = match (store.get_meta("auth_jwt"), store.get_meta("user_email")) {
+            (Some(token), Some(email)) => Some(Session { email, token }),
+            _ => None,
+        };
+
+        Ok(Arc::new(Self {
+            store: Mutex::new(store),
+            http,
+            api_url: Mutex::new(stored_api),
+            auth_url,
+            session: Mutex::new(session),
+        }))
+    }
+
+    pub fn api_url(&self) -> String {
+        self.api_url.lock().unwrap().clone()
+    }
+
+    pub fn set_api_url(&self, url: String) -> Result<()> {
+        let trimmed = url.trim().trim_end_matches('/').to_string();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidInput {
+                message: "URL server tidak boleh kosong".to_string(),
+            });
+        }
+        *self.api_url.lock().unwrap() = trimmed.clone();
+        let store = self.store.lock().unwrap();
+        store.set_meta("api_url", &trimmed)
+    }
+
+    pub fn current_user(&self) -> Option<Account> {
+        self.session.lock().unwrap().as_ref().map(|s| Account {
+            email: s.email.clone(),
+            token_hint: s
+                .token
+                .chars()
+                .take(6)
+                .collect::<String>()
+                .to_string(),
+        })
+    }
+
+    pub fn banks(&self) -> Result<Vec<Bank>> {
+        self.store.lock().unwrap().banks()
+    }
+
+    pub fn transactions(&self) -> Result<Vec<Tx>> {
+        self.store.lock().unwrap().transactions()
+    }
+
+    pub fn pending_count(&self) -> u32 {
+        self.store.lock().unwrap().pending()
+    }
+
+    pub fn last_synced_seq(&self) -> i64 {
+        self.store.lock().unwrap().last_seq()
+    }
+
+    pub fn create_bank(
+        &self,
+        name: String,
+        target_amount: i64,
+        initial_balance: i64,
+        currency: String,
+        plan_amount: i64,
+        plan_frequency: PlanKind,
+    ) -> Result<Bank> {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return Err(CoreError::InvalidInput {
+                message: "Nama celengan wajib diisi".to_string(),
+            });
+        }
+        if target_amount < 0 || initial_balance < 0 {
+            return Err(CoreError::InvalidInput {
+                message: "Nominal tidak boleh negatif".to_string(),
+            });
+        }
+
+        let now = now_iso();
+        let row = BankRow {
+            id: Uuid::now_v7().to_string(),
+            name,
+            target_amount,
+            initial_balance,
+            currency: if currency.trim().is_empty() {
+                "IDR".to_string()
+            } else {
+                currency
+            },
+            plan_amount,
+            plan_frequency: plan_frequency.as_str().to_string(),
+            cover_image_key: None,
+            created_at: now.clone(),
+            updated_at: now,
+            deleted_at: None,
+            server_seq: 0,
+        };
+
+        let store = self.store.lock().unwrap();
+        store.upsert_bank_row(&row, true)?;
+        store.enqueue(&format!("pb:{}", row.id), "piggy_bank", bank_payload(&row))?;
+        drop(store);
+        self.find_bank(&row.id)
+    }
+
+    pub fn update_bank(
+        &self,
+        id: String,
+        name: String,
+        target_amount: i64,
+        initial_balance: i64,
+        currency: String,
+        plan_amount: i64,
+        plan_frequency: PlanKind,
+    ) -> Result<Bank> {
+        let store = self.store.lock().unwrap();
+        let mut row = store
+            .find_bank(&id)
+            .ok_or_else(|| CoreError::InvalidInput {
+                message: "Celengan tidak ditemukan".to_string(),
+            })?;
+        row.name = name.trim().to_string();
+        row.target_amount = target_amount.max(0);
+        row.initial_balance = initial_balance.max(0);
+        row.currency = currency;
+        row.plan_amount = plan_amount.max(0);
+        row.plan_frequency = plan_frequency.as_str().to_string();
+        row.updated_at = now_iso();
+        store.upsert_bank_row(&row, true)?;
+        store.enqueue(&format!("pb:{}", row.id), "piggy_bank", bank_payload(&row))?;
+        drop(store);
+        self.find_bank(&id)
+    }
+
+    pub fn delete_bank(&self, id: String) -> Result<()> {
+        let store = self.store.lock().unwrap();
+        let mut row = store.find_bank(&id).ok_or_else(|| CoreError::InvalidInput {
+            message: "Celengan tidak ditemukan".to_string(),
+        })?;
+        let now = now_iso();
+        row.deleted_at = Some(now.clone());
+        row.updated_at = now;
+        store.upsert_bank_row(&row, true)?;
+        store.enqueue(&format!("pb:{}", row.id), "piggy_bank", bank_payload(&row))?;
+        store
+            .conn
+            .execute(
+                "UPDATE transactions SET deleted_at = ?1, pending_sync = 1 WHERE piggy_bank_id = ?2 AND deleted_at IS NULL",
+                params![row.updated_at, id],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn add_transaction(
+        &self,
+        bank_id: String,
+        kind: TxKind,
+        amount: i64,
+        note: Option<String>,
+    ) -> Result<Tx> {
+        if amount <= 0 {
+            return Err(CoreError::InvalidInput {
+                message: "Nominal harus lebih dari 0".to_string(),
+            });
+        }
+        let store = self.store.lock().unwrap();
+        if store.find_bank(&bank_id).is_none() {
+            return Err(CoreError::InvalidInput {
+                message: "Celengan tidak ditemukan".to_string(),
+            });
+        }
+        let now = now_iso();
+        let row = TxRow {
+            id: Uuid::now_v7().to_string(),
+            piggy_bank_id: bank_id,
+            tx_type: kind.as_str().to_string(),
+            amount,
+            note: note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()),
+            attachment_key: None,
+            occurred_at: now.clone(),
+            created_at: now.clone(),
+            updated_at: now,
+            deleted_at: None,
+            server_seq: 0,
+        };
+        store.upsert_tx_row(&row, true)?;
+        store.enqueue(&format!("tx:{}", row.id), "transaction", tx_payload(&row))?;
+        drop(store);
+        self.find_tx(&row.id)
+    }
+
+    pub fn update_tx_note(&self, id: String, note: Option<String>) -> Result<Tx> {
+        let store = self.store.lock().unwrap();
+        let mut row = store.find_tx(&id).ok_or_else(|| CoreError::InvalidInput {
+            message: "Transaksi tidak ditemukan".to_string(),
+        })?;
+        row.note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+        row.updated_at = now_iso();
+        store.upsert_tx_row(&row, true)?;
+        store.enqueue(&format!("tx:{}", row.id), "transaction", tx_payload(&row))?;
+        drop(store);
+        self.find_tx(&id)
+    }
+
+    pub fn delete_transaction(&self, id: String) -> Result<()> {
+        let store = self.store.lock().unwrap();
+        let mut row = store.find_tx(&id).ok_or_else(|| CoreError::InvalidInput {
+            message: "Transaksi tidak ditemukan".to_string(),
+        })?;
+        let now = now_iso();
+        row.deleted_at = Some(now.clone());
+        row.updated_at = now;
+        store.upsert_tx_row(&row, true)?;
+        store.enqueue(&format!("tx:{}", row.id), "transaction", tx_payload(&row))?;
+        Ok(())
+    }
+
+    pub async fn sign_in(&self, email: String, password: String) -> Result<Account> {
+        let email = email.trim().to_lowercase();
+        if email.is_empty() || !email.contains('@') {
+            return Err(CoreError::InvalidInput {
+                message: "Email tidak valid".to_string(),
+            });
+        }
+
+        if password.trim().is_empty() {
+            return self.sign_in_dev(email).await;
+        }
+
+        let auth_base = self.auth_url.trim_end_matches('/').to_string();
+        if auth_base.is_empty() {
+            return Err(CoreError::InvalidInput {
+                message: "Auth URL belum dikonfigurasi".to_string(),
+            });
+        }
+
+        let sign_in_url = format!("{auth_base}/sign-in/email");
+        let response = self
+            .http
+            .post(&sign_in_url)
+            .json(&json!({ "email": email, "password": password }))
+            .send()
+            .await
+            .map_err(|err| CoreError::Network {
+                message: err.to_string(),
+            })?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(CoreError::Server {
+                message: format!("login gagal ({status}) {}", body.chars().take(160).collect::<String>()),
+            });
+        }
+
+        let token = match self.fetch_auth_jwt(&auth_base).await {
+            Some(token) => token,
+            None => self.dev_token(&email).await?,
+        };
+
+        let store = self.store.lock().unwrap();
+        store.set_meta("auth_jwt", &token)?;
+        store.set_meta("user_email", &email)?;
+        drop(store);
+
+        *self.session.lock().unwrap() = Some(Session {
+            email: email.clone(),
+            token,
+        });
+
+        self.current_user().ok_or(CoreError::NotSignedIn)
+    }
+
+    pub async fn sign_up(
+        &self,
+        email: String,
+        password: String,
+        name: String,
+    ) -> Result<Account> {
+        let auth_base = self.auth_url.trim_end_matches('/').to_string();
+        if auth_base.is_empty() {
+            return Err(CoreError::InvalidInput {
+                message: "Auth URL belum dikonfigurasi".to_string(),
+            });
+        }
+        let display = if name.trim().is_empty() {
+            email.split('@').next().unwrap_or("Penabung").to_string()
+        } else {
+            name
+        };
+        let response = self
+            .http
+            .post(format!("{auth_base}/sign-up/email"))
+            .json(&json!({ "email": email.trim().to_lowercase(), "password": password, "name": display }))
+            .send()
+            .await
+            .map_err(|err| CoreError::Network {
+                message: err.to_string(),
+            })?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(CoreError::Server {
+                message: format!("pendaftaran gagal ({status}) {}", body.chars().take(160).collect::<String>()),
+            });
+        }
+
+        self.sign_in(email, password).await
+    }
+
+    pub async fn sign_out(&self) -> Result<()> {
+        let store = self.store.lock().unwrap();
+        let _ = store.conn.execute("DELETE FROM meta WHERE key IN ('auth_jwt', 'user_email')", []);
+        store.clear_all()?;
+        drop(store);
+        *self.session.lock().unwrap() = None;
+        Ok(())
+    }
+
+    pub async fn sync(&self) -> Result<SyncReport> {
+        let session = {
+            let guard = self.session.lock().unwrap();
+            guard
+                .as_ref()
+                .map(|s| (s.email.clone(), s.token.clone()))
+                .ok_or(CoreError::NotSignedIn)?
+        };
+        let _ = session;
+
+        let api = self.api_url();
+        let token = {
+            let guard = self.session.lock().unwrap();
+            guard.as_ref().map(|s| s.token.clone()).unwrap()
+        };
+
+        // Push local outbox first, then pull everything newer than the last cursor.
+        let (banks_payload, txs_payload, outbox_ids) = {
+            let store = self.store.lock().unwrap();
+            let rows = store.outbox_rows()?;
+            let mut banks = Vec::new();
+            let mut txs = Vec::new();
+            for (_, entity, payload) in &rows {
+                let value: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
+                if entity == "piggy_bank" {
+                    banks.push(value);
+                } else {
+                    txs.push(value);
+                }
+            }
+            (banks, txs, rows.len())
+        };
+
+        let mut pushed = 0u32;
+        let mut rejected: Vec<String> = Vec::new();
+        let mut latest_seq = self.last_synced_seq();
+
+        if outbox_ids > 0 {
+            let response = self
+                .http
+                .post(format!("{api}/api/v1/sync/push"))
+                .bearer_auth(&token)
+                .json(&json!({ "piggy_banks": banks_payload, "transactions": txs_payload }))
+                .send()
+                .await
+                .map_err(|err| CoreError::Network {
+                    message: err.to_string(),
+                })?;
+
+            let status = response.status();
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                return Err(CoreError::Server {
+                    message: "Sesi kedaluwarsa, silakan masuk ulang".to_string(),
+                });
+            }
+            if !status.is_success() {
+                let body = response.text().await.unwrap_or_default();
+                return Err(CoreError::Server {
+                    message: format!("push gagal ({status}) {}", body.chars().take(160).collect::<String>()),
+                });
+            }
+
+            #[derive(serde::Deserialize)]
+            struct PushResponse {
+                #[serde(default)]
+                accepted_piggy_bank_ids: Vec<Uuid>,
+                #[serde(default)]
+                accepted_transaction_ids: Vec<Uuid>,
+                #[serde(default)]
+                rejected: Vec<Value>,
+                #[serde(default)]
+                latest_seq: i64,
+            }
+
+            let parsed: PushResponse = response.json().await.map_err(|err| CoreError::Network {
+                message: err.to_string(),
+            })?;
+
+            let accepted_banks: Vec<String> =
+                parsed.accepted_piggy_bank_ids.iter().map(|id| id.to_string()).collect();
+            let accepted_txs: Vec<String> =
+                parsed.accepted_transaction_ids.iter().map(|id| id.to_string()).collect();
+            pushed = (accepted_banks.len() + accepted_txs.len()) as u32;
+            latest_seq = parsed.latest_seq;
+            rejected = parsed
+                .rejected
+                .iter()
+                .filter_map(|r| r.get("reason").and_then(|v| v.as_str()).map(str::to_string))
+                .collect();
+
+            self.store
+                .lock()
+                .unwrap()
+                .clear_outbox(&accepted_banks, &accepted_txs)?;
+        }
+
+        let mut pulled = 0u32;
+        let mut cursor = latest_seq;
+        loop {
+            let response = self
+                .http
+                .get(format!("{api}/api/v1/sync/pull"))
+                .query(&[("since_seq", cursor.to_string())])
+                .bearer_auth(&token)
+                .send()
+                .await
+                .map_err(|err| CoreError::Network {
+                    message: err.to_string(),
+                })?;
+
+            if !response.status().is_success() {
+                let status = response.status();
+                return Err(CoreError::Server {
+                    message: format!("pull gagal ({status})"),
+                });
+            }
+
+            let page: SyncPullResponse = response.json().await.map_err(|err| CoreError::Network {
+                message: err.to_string(),
+            })?;
+
+            {
+                let store = self.store.lock().unwrap();
+                for bank in &page.piggy_banks {
+                    let row = BankRow {
+                        id: bank.id.to_string(),
+                        name: bank.name.clone(),
+                        target_amount: bank.target_amount,
+                        initial_balance: bank.initial_balance,
+                        currency: bank.currency.clone(),
+                        plan_amount: bank.plan_amount,
+                        plan_frequency: plan_frequency_str(bank.plan_frequency).to_string(),
+                        cover_image_key: bank.cover_image_key.clone(),
+                        created_at: iso(bank.created_at),
+                        updated_at: iso(bank.updated_at),
+                        deleted_at: bank.deleted_at.map(iso),
+                        server_seq: bank.server_seq,
+                    };
+                    store.upsert_bank_row(&row, false)?;
+                    pulled += 1;
+                }
+                for item in &page.transactions {
+                    let row = TxRow {
+                        id: item.id.to_string(),
+                        piggy_bank_id: item.piggy_bank_id.to_string(),
+                        tx_type: tx_type_str(item.tx_type).to_string(),
+                        amount: item.amount,
+                        note: item.note.clone(),
+                        attachment_key: item.attachment_key.clone(),
+                        occurred_at: iso(item.occurred_at),
+                        created_at: iso(item.created_at),
+                        updated_at: iso(item.updated_at),
+                        deleted_at: item.deleted_at.map(iso),
+                        server_seq: item.server_seq,
+                    };
+                    store.upsert_tx_row(&row, false)?;
+                    pulled += 1;
+                }
+                cursor = page.latest_seq;
+                store.set_last_seq(cursor)?;
+            }
+
+            if !page.has_more {
+                break;
+            }
+        }
+
+        Ok(SyncReport {
+            pushed,
+            pulled,
+            pending: self.store.lock().unwrap().pending(),
+            latest_seq: cursor,
+            rejected,
+        })
+    }
+}
+
+impl CelenganCore {
+    async fn fetch_auth_jwt(&self, auth_base: &str) -> Option<String> {
+        let response = self
+            .http
+            .get(format!("{auth_base}/token"))
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let parsed: Value = response.json().await.ok()?;
+        parsed.get("token").and_then(|v| v.as_str()).map(str::to_string)
+    }
+
+    async fn dev_token(&self, email: &str) -> Result<String> {
+        let api = self.api_url();
+        let response = self
+            .http
+            .post(format!("{api}/api/v1/auth/dev-login"))
+            .json(&json!({ "email": email }))
+            .send()
+            .await
+            .map_err(|err| CoreError::Network {
+                message: err.to_string(),
+            })?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(CoreError::Server {
+                message: format!("token server gagal ({status}) {}", body.chars().take(160).collect::<String>()),
+            });
+        }
+        let parsed: Value = response.json().await.map_err(|err| CoreError::Network {
+            message: err.to_string(),
+        })?;
+        parsed
+            .get("token")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or(CoreError::Server {
+                message: "respons token tidak valid".to_string(),
+            })
+    }
+
+    async fn sign_in_dev(&self, email: String) -> Result<Account> {
+        let token = self.dev_token(&email).await?;
+        {
+            let store = self.store.lock().unwrap();
+            store.set_meta("auth_jwt", &token)?;
+            store.set_meta("user_email", &email)?;
+        }
+        *self.session.lock().unwrap() = Some(Session {
+            email: email.clone(),
+            token,
+        });
+        self.current_user().ok_or(CoreError::NotSignedIn)
+    }
+
+    fn find_bank(&self, id: &str) -> Result<Bank> {
+        self.banks()?
+            .into_iter()
+            .find(|b| b.id == id)
+            .ok_or_else(|| CoreError::InvalidInput {
+                message: "Celengan tidak ditemukan".to_string(),
+            })
+    }
+
+    fn find_tx(&self, id: &str) -> Result<Tx> {
+        self.transactions()?
+            .into_iter()
+            .find(|t| t.id == id)
+            .ok_or_else(|| CoreError::InvalidInput {
+                message: "Transaksi tidak ditemukan".to_string(),
+            })
+    }
+}
+
+fn iso(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn plan_frequency_str(freq: PlanFrequency) -> &'static str {
+    freq.as_str()
+}
+
+fn tx_type_str(kind: TxType) -> &'static str {
+    match kind {
+        TxType::Deposit => "deposit",
+        TxType::Withdrawal => "withdrawal",
+    }
+}
+
+#[allow(dead_code)]
+fn parse_ts(value: &str) -> Option<DateTime<Utc>> {
+    parse_iso(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_core() -> Arc<CelenganCore> {
+        let dir = std::env::temp_dir().join(format!("celengan-core-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("local.db");
+        CelenganCore::new(
+            path.to_string_lossy().to_string(),
+            "http://127.0.0.1:9".to_string(),
+            String::new(),
+        )
+        .expect("core")
+    }
+
+    #[test]
+    fn creating_a_bank_queues_one_mutation() {
+        let core = temp_core();
+        let bank = core
+            .create_bank("Dana Darurat".into(), 1_000_000, 0, "IDR".into(), 0, PlanKind::None)
+            .expect("create");
+
+        assert_eq!(bank.name, "Dana Darurat");
+        assert!(bank.pending_sync);
+        assert_eq!(core.pending_count(), 1);
+    }
+
+    #[test]
+    fn balance_tracks_deposits_and_withdrawals() {
+        let core = temp_core();
+        let bank = core
+            .create_bank("Motor".into(), 5_000_000, 100_000, "IDR".into(), 0, PlanKind::None)
+            .expect("create");
+
+        core.add_transaction(bank.id.clone(), TxKind::Deposit, 250_000, Some("gajian".into()))
+            .expect("deposit");
+        core.add_transaction(bank.id.clone(), TxKind::Withdrawal, 50_000, None)
+            .expect("withdraw");
+
+        let refreshed = core.banks().expect("banks").into_iter().next().expect("one bank");
+        assert_eq!(refreshed.balance, 300_000);
+        assert_eq!(refreshed.tx_count, 2);
+        assert_eq!(core.pending_count(), 3);
+    }
+
+    #[test]
+    fn deleting_a_bank_keeps_a_tombstone_payload() {
+        let core = temp_core();
+        let bank = core
+            .create_bank("Laptop".into(), 2_000_000, 0, "IDR".into(), 0, PlanKind::None)
+            .expect("create");
+        core.delete_bank(bank.id.clone()).expect("delete");
+
+        assert!(core.banks().expect("banks").is_empty());
+        let store = core.store.lock().unwrap();
+        let payload = store
+            .conn
+            .query_row(
+                "SELECT payload_json FROM outbox WHERE id = ?1",
+                [format!("pb:{}", bank.id)],
+                |row| row.get::<_, String>(0),
+            )
+            .expect("payload");
+        let value: Value = serde_json::from_str(&payload).expect("json");
+        assert!(value.get("deleted_at").map(|v| !v.is_null()).unwrap_or(false));
+    }
+
+    #[test]
+    fn rejects_blank_names_and_zero_amounts() {
+        let core = temp_core();
+        assert!(core
+            .create_bank("  ".into(), 1000, 0, "IDR".into(), 0, PlanKind::None)
+            .is_err());
+
+        let bank = core
+            .create_bank("Bensin".into(), 1000, 0, "IDR".into(), 0, PlanKind::None)
+            .expect("create");
+        assert!(core.add_transaction(bank.id, TxKind::Deposit, 0, None).is_err());
+    }
+}
