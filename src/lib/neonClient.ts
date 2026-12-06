@@ -110,12 +110,14 @@ export async function fetchSealedLiveQuery(
 export async function uploadReceiptFile(
   token: string,
   file: File,
+  folder: "receipts" | "covers" = "receipts",
 ): Promise<{ key: string; url: string }> {
   if (!neonFunctionBase) {
     throw new Error("URL Neon Function belum dikonfigurasi");
   }
   const form = new FormData();
   form.append("file", file);
+  form.append("folder", folder);
 
   const res = await fetch(`${neonFunctionBase}/api/v1/storage/receipts`, {
     method: "POST",
@@ -125,7 +127,7 @@ export async function uploadReceiptFile(
 
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
-    throw new Error(body.error ?? `Upload bukti gagal (${res.status})`);
+    throw new Error(body.error ?? `Upload berkas gagal (${res.status})`);
   }
   return res.json();
 }

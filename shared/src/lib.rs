@@ -39,12 +39,49 @@ impl TxType {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanFrequency {
+    #[default]
+    None,
+    Daily,
+    Weekly,
+    Monthly,
+}
+
+impl PlanFrequency {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PlanFrequency::None => "none",
+            PlanFrequency::Daily => "daily",
+            PlanFrequency::Weekly => "weekly",
+            PlanFrequency::Monthly => "monthly",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "none" => Some(PlanFrequency::None),
+            "daily" => Some(PlanFrequency::Daily),
+            "weekly" => Some(PlanFrequency::Weekly),
+            "monthly" => Some(PlanFrequency::Monthly),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PiggyBankDto {
     pub id: Uuid,
     pub name: String,
     pub target_amount: i64,
     pub initial_balance: i64,
+    #[serde(default)]
+    pub plan_amount: i64,
+    #[serde(default)]
+    pub plan_frequency: PlanFrequency,
+    #[serde(default)]
+    pub cover_image_key: Option<String>,
     pub updated_at: DateTime<Utc>,
     pub deleted_at: Option<DateTime<Utc>>,
     pub server_seq: i64,
@@ -71,6 +108,12 @@ pub struct PiggyBankMutation {
     pub name: String,
     pub target_amount: i64,
     pub initial_balance: i64,
+    #[serde(default)]
+    pub plan_amount: i64,
+    #[serde(default)]
+    pub plan_frequency: PlanFrequency,
+    #[serde(default)]
+    pub cover_image_key: Option<String>,
     pub client_updated_at: DateTime<Utc>,
     pub deleted_at: Option<DateTime<Utc>>,
 }
@@ -137,6 +180,20 @@ pub fn compute_balance(initial_balance: i64, transactions: &[TransactionDto]) ->
         })
 }
 
+/// Estimates periods remaining (ceiling division) to reach target_amount from current_balance.
+pub fn estimate_periods_remaining(
+    current_balance: i64,
+    target_amount: i64,
+    plan_amount: i64,
+    frequency: PlanFrequency,
+) -> Option<i64> {
+    if frequency == PlanFrequency::None || plan_amount <= 0 || target_amount <= current_balance {
+        return None;
+    }
+    let remaining = target_amount - current_balance;
+    Some((remaining + plan_amount - 1) / plan_amount)
+}
+
 pub fn validate_piggy_bank_mutation(m: &PiggyBankMutation) -> Result<(), String> {
     let trimmed = m.name.trim();
     if trimmed.is_empty() {
@@ -152,6 +209,15 @@ pub fn validate_piggy_bank_mutation(m: &PiggyBankMutation) -> Result<(), String>
     }
     if m.initial_balance < 0 {
         return Err("Initial balance cannot be negative".to_string());
+    }
+    if m.plan_amount < 0 {
+        return Err("Plan amount cannot be negative".to_string());
+    }
+    if let Some(key) = &m.cover_image_key {
+        let trimmed_key = key.trim();
+        if trimmed_key.len() > MAX_ATTACHMENT_KEY_LEN || trimmed_key.contains("..") {
+            return Err("Invalid cover image key".to_string());
+        }
     }
     Ok(())
 }
@@ -225,6 +291,22 @@ mod tests {
     }
 
     #[test]
+    fn estimate_periods_uses_ceiling_division() {
+        assert_eq!(
+            estimate_periods_remaining(150_000, 1_000_000, 50_000, PlanFrequency::Daily),
+            Some(17)
+        );
+        assert_eq!(
+            estimate_periods_remaining(1_000_000, 1_000_000, 50_000, PlanFrequency::Daily),
+            None
+        );
+        assert_eq!(
+            estimate_periods_remaining(0, 100_000, 0, PlanFrequency::Weekly),
+            None
+        );
+    }
+
+    #[test]
     fn validation_rejects_empty_name_and_zero_amount() {
         let now = Utc::now();
         let bad_bank = PiggyBankMutation {
@@ -232,6 +314,9 @@ mod tests {
             name: "   ".to_string(),
             target_amount: 100_000,
             initial_balance: 0,
+            plan_amount: 0,
+            plan_frequency: PlanFrequency::None,
+            cover_image_key: None,
             client_updated_at: now,
             deleted_at: None,
         };

@@ -9,8 +9,9 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use shared::{
     validate_piggy_bank_mutation, validate_transaction_mutation, PiggyBankDto, PiggyBankMutation,
-    SyncEntityKind, SyncPullResponse, SyncPushRequest, SyncPushResponse, SyncRejection,
-    TransactionDto, TransactionMutation, TxType, MAX_ACTIVE_PIGGY_BANKS, MAX_SYNC_BATCH_SIZE,
+    PlanFrequency, SyncEntityKind, SyncPullResponse, SyncPushRequest, SyncPushResponse,
+    SyncRejection, TransactionDto, TransactionMutation, TxType, MAX_ACTIVE_PIGGY_BANKS,
+    MAX_SYNC_BATCH_SIZE,
 };
 use sqlx::{FromRow, Postgres, Transaction};
 use tokio_stream::{wrappers::BroadcastStream, Stream, StreamExt};
@@ -30,22 +31,33 @@ struct PiggyBankRow {
     name: String,
     target_amount: i64,
     initial_balance: i64,
+    plan_amount: i64,
+    plan_frequency: String,
+    cover_image_key: Option<String>,
     updated_at: DateTime<Utc>,
     deleted_at: Option<DateTime<Utc>>,
     server_seq: i64,
 }
 
-impl From<PiggyBankRow> for PiggyBankDto {
-    fn from(r: PiggyBankRow) -> Self {
-        Self {
+impl TryFrom<PiggyBankRow> for PiggyBankDto {
+    type Error = AppError;
+
+    fn try_from(r: PiggyBankRow) -> Result<Self, Self::Error> {
+        let plan_frequency = PlanFrequency::from_str(&r.plan_frequency).ok_or_else(|| {
+            AppError::Internal(format!("Invalid plan_frequency {} in database", r.plan_frequency))
+        })?;
+        Ok(Self {
             id: r.id,
             name: r.name,
             target_amount: r.target_amount,
             initial_balance: r.initial_balance,
+            plan_amount: r.plan_amount,
+            plan_frequency,
+            cover_image_key: r.cover_image_key,
             updated_at: r.updated_at,
             deleted_at: r.deleted_at,
             server_seq: r.server_seq,
-        }
+        })
     }
 }
 
@@ -186,7 +198,7 @@ pub async fn pull(
     let fetch_limit = limit + 1;
 
     let mut bank_rows: Vec<PiggyBankRow> = sqlx::query_as(
-        "SELECT id, name, target_amount, initial_balance, updated_at, deleted_at, server_seq
+        "SELECT id, name, target_amount, initial_balance, plan_amount, plan_frequency, cover_image_key, updated_at, deleted_at, server_seq
          FROM piggy_banks
          WHERE user_id = $1 AND server_seq > $2
          ORDER BY server_seq ASC
@@ -244,7 +256,10 @@ pub async fn pull(
         bank_max.max(tx_max)
     };
 
-    let piggy_banks: Vec<PiggyBankDto> = bank_rows.into_iter().map(Into::into).collect();
+    let piggy_banks: Vec<PiggyBankDto> = bank_rows
+        .into_iter()
+        .map(TryInto::try_into)
+        .collect::<Result<Vec<_>, _>>()?;
     let transactions: Vec<TransactionDto> = tx_rows
         .into_iter()
         .map(TryInto::try_into)
@@ -322,6 +337,11 @@ async fn apply_piggy_bank_mutation(
     }
 
     let trimmed_name = m.name.trim();
+    let clean_cover_key = m
+        .cover_image_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     // Clamp client clock skew so a misconfigured device clock cannot lock future edits.
     let effective_updated_at = m.client_updated_at.min(Utc::now() + ChronoDuration::minutes(5));
 
@@ -342,14 +362,20 @@ async fn apply_piggy_bank_mutation(
                      SET name = $1,
                          target_amount = $2,
                          initial_balance = $3,
-                         updated_at = $4,
-                         deleted_at = $5,
+                         plan_amount = $4,
+                         plan_frequency = $5,
+                         cover_image_key = $6,
+                         updated_at = $7,
+                         deleted_at = $8,
                          server_seq = nextval('sync_seq')
-                     WHERE id = $6 AND user_id = $7",
+                     WHERE id = $9 AND user_id = $10",
                 )
                 .bind(trimmed_name)
                 .bind(m.target_amount)
                 .bind(m.initial_balance)
+                .bind(m.plan_amount)
+                .bind(m.plan_frequency.as_str())
+                .bind(clean_cover_key)
                 .bind(effective_updated_at)
                 .bind(m.deleted_at)
                 .bind(m.id)
@@ -379,14 +405,17 @@ async fn apply_piggy_bank_mutation(
 
             sqlx::query(
                 "INSERT INTO piggy_banks
-                    (id, user_id, name, target_amount, initial_balance, updated_at, deleted_at, server_seq)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, nextval('sync_seq'))",
+                    (id, user_id, name, target_amount, initial_balance, plan_amount, plan_frequency, cover_image_key, updated_at, deleted_at, server_seq)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, nextval('sync_seq'))",
             )
             .bind(m.id)
             .bind(user_id)
             .bind(trimmed_name)
             .bind(m.target_amount)
             .bind(m.initial_balance)
+            .bind(m.plan_amount)
+            .bind(m.plan_frequency.as_str())
+            .bind(clean_cover_key)
             .bind(effective_updated_at)
             .bind(m.deleted_at)
             .execute(&mut **db_tx)

@@ -1,10 +1,14 @@
 export type TxType = "deposit" | "withdrawal";
+export type PlanFrequency = "none" | "daily" | "weekly" | "monthly";
 
 export interface PiggyBank {
   id: string;
   name: string;
   target_amount: number;
   initial_balance: number;
+  plan_amount: number;
+  plan_frequency: PlanFrequency;
+  cover_image_key: string | null;
   updated_at: string;
   deleted_at: string | null;
   server_seq: number;

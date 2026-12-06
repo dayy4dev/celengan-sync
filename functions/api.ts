@@ -174,7 +174,7 @@ app.post("/api/v1/realtime/seal", requireAuth, async (c) => {
 
   if (target === "piggy_banks") {
     const query = rawSql(
-      `SELECT id, name, target_amount, initial_balance, updated_at, deleted_at, server_seq
+      `SELECT id, name, target_amount, initial_balance, plan_amount, plan_frequency, cover_image_key, updated_at, deleted_at, server_seq
        FROM piggy_banks
        WHERE user_id = $1
        ORDER BY server_seq DESC
@@ -214,6 +214,7 @@ app.post("/api/v1/storage/receipts", requireAuth, async (c) => {
   const userUuid = c.get("userUuid");
   const form = await c.req.formData().catch(() => null);
   const file = form?.get("file");
+  const folder = form?.get("folder") === "covers" ? "covers" : "receipts";
 
   if (!file || !(file instanceof File)) {
     return c.json({ error: "Multipart field 'file' is required" }, 400);
@@ -223,7 +224,7 @@ app.post("/api/v1/storage/receipts", requireAuth, async (c) => {
   }
 
   const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 64) || "receipt.bin";
-  const key = `receipts/${userUuid}/${crypto.randomUUID()}-${safeName}`;
+  const key = `${folder}/${userUuid}/${crypto.randomUUID()}-${safeName}`;
   const bytes = new Uint8Array(await file.arrayBuffer());
 
   const files = getReceiptFiles();
@@ -235,10 +236,18 @@ app.post("/api/v1/storage/receipts", requireAuth, async (c) => {
   return c.json({ key, url }, 201);
 });
 
+function isOwnedStorageKey(userUuid: string, key: string): boolean {
+  if (key.includes("..")) return false;
+  return (
+    key.startsWith(`receipts/${userUuid}/`) ||
+    key.startsWith(`covers/${userUuid}/`)
+  );
+}
+
 app.get("/api/v1/storage/presign", requireAuth, async (c) => {
   const userUuid = c.get("userUuid");
   const key = c.req.query("key") ?? "";
-  if (!key.startsWith(`receipts/${userUuid}/`) || key.includes("..")) {
+  if (!isOwnedStorageKey(userUuid, key)) {
     return c.json({ error: "Forbidden object key" }, 403);
   }
   const files = getReceiptFiles();
@@ -253,7 +262,7 @@ app.get("/api/v1/storage/presign", requireAuth, async (c) => {
 app.delete("/api/v1/storage/receipts", requireAuth, async (c) => {
   const userUuid = c.get("userUuid");
   const key = c.req.query("key") ?? "";
-  if (!key.startsWith(`receipts/${userUuid}/`) || key.includes("..")) {
+  if (!isOwnedStorageKey(userUuid, key)) {
     return c.json({ error: "Forbidden object key" }, 403);
   }
   await getReceiptFiles().delete(key);
