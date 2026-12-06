@@ -78,6 +78,58 @@ object Progress {
     }
 }
 
+data class GoalInfo(
+    val remainingText: String,
+    val etaText: String?,
+    val isAchieved: Boolean,
+)
+
+fun frequencyLabel(kind: PlanKind): String = when (kind) {
+    PlanKind.DAILY -> "hari"
+    PlanKind.WEEKLY -> "minggu"
+    PlanKind.MONTHLY -> "bulan"
+    else -> ""
+}
+
+// Mirrors estimateGoal() in the Svelte app so both clients explain the plan the same way.
+fun estimateGoal(balance: Long, bank: BankRef): GoalInfo {
+    if (bank.targetAmount > 0 && balance >= bank.targetAmount) {
+        return GoalInfo("Target tercapai", null, true)
+    }
+    val remaining = (bank.targetAmount - balance).coerceAtLeast(0)
+    val remainingText = if (bank.targetAmount > 0) {
+        "Kurang ${Currencies.money(remaining, bank.currency)}"
+    } else {
+        "Tanpa target nominal"
+    }
+    if (bank.planFrequency == PlanKind.NONE || bank.planAmount <= 0 || remaining <= 0) {
+        return GoalInfo(remainingText, null, false)
+    }
+    val periods = ((remaining + bank.planAmount - 1) / bank.planAmount)
+    val unit = frequencyLabel(bank.planFrequency)
+    val est = when (bank.planFrequency) {
+        PlanKind.DAILY -> java.time.LocalDate.now().plusDays(periods)
+        PlanKind.WEEKLY -> java.time.LocalDate.now().plusWeeks(periods)
+        PlanKind.MONTHLY -> java.time.LocalDate.now().plusMonths(periods)
+        else -> java.time.LocalDate.now()
+    }
+    val formatted = est.format(
+        java.time.format.DateTimeFormatter.ofPattern("d MMM yyyy", java.util.Locale.forLanguageTag("in-ID")),
+    )
+    return GoalInfo(
+        remainingText,
+        "Rencana ${Currencies.money(bank.planAmount, bank.currency)}/$unit, estimasi $periods $unit lagi ($formatted)",
+        false,
+    )
+}
+
+data class BankRef(
+    val targetAmount: Long,
+    val currency: String,
+    val planAmount: Long,
+    val planFrequency: PlanKind,
+)
+
 fun relativeDate(iso: String): String {
     return try {
         val instant = java.time.Instant.parse(iso)

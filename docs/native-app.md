@@ -51,12 +51,38 @@ local debug keystore so it is only meant for on-device measurement, not store di
 - Blank password falls back to `POST {apiBase}/api/v1/auth/dev-login`, which the server only
   allows for emails listed in `DEV_AUTH_EMAILS`.
 
+
+## Feature parity with the web build
+
+| Feature | Native |
+|---|---|
+| Email/password sign-in and sign-up (Neon Auth, cookie jar + `/token` JWT) | yes |
+| Dev login for allowlisted emails (blank password) | yes |
+| Offline SQLite store + outbox, push/pull sync, tombstones | yes |
+| Create/edit/delete piggy bank, deposit/withdraw, note edit/delete | yes |
+| Multi-currency picker (8 currencies with presets) | yes |
+| Savings plan (`plan_amount` + daily/weekly/monthly) and ETA hint | yes |
+| Quick "setor cepat" for the planned amount | yes |
+| Cover image per bank (uploaded to Neon object storage, cached locally) | yes |
+| Receipt image per transaction + full-screen viewer | yes |
+| Photo/compact card layouts, light/dark theme | yes |
+| Settings sheet: theme, layout, server URL, account, sync, sign-out | yes |
+
+Images upload through `POST {functionsUrl}/api/v1/storage/receipts` (multipart `file` + `folder`)
+which only accepts a Neon-signed JWT, so the allowlisted dev-login account can sync data but cannot
+upload images; a real signed-in account can do both.
+
+Neon Auth rejects requests without an `Origin` header (`MISSING_ORIGIN`); the core sends
+`Origin: http://localhost`, the same origin the Capacitor build used.
+
 ## Measured on MuMu emulator (x86_64), release build
 
 | Metric | WebView APK | Native APK |
 |---|---|---|
-| APK size | 13.2 MB | 12.7 MB |
-| Cold start | 1088 ms | 372 ms |
+| APK size | 13.2 MB | 13.1 MB |
+| Cold start | 1088 ms | 234-372 ms |
 | Hot start | 142 ms | 169 ms |
-| PSS | 136.5 MB | 71.7 MB |
+| PSS | 136.5 MB | 65-72 MB |
 | Idle CPU | 0.0% | 0.0% |
+
+Cover images, receipt images, plan hints and both card layouts are part of the measured build above.

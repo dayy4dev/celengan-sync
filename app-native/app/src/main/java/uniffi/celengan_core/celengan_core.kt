@@ -757,6 +757,16 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
+
+
+
+
+
+
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -788,9 +798,17 @@ fun uniffi_celengan_core_checksum_method_celengancore_delete_transaction(
 ): Short
 fun uniffi_celengan_core_checksum_method_celengancore_last_synced_seq(
 ): Short
+fun uniffi_celengan_core_checksum_method_celengancore_local_image_path(
+): Short
 fun uniffi_celengan_core_checksum_method_celengancore_pending_count(
 ): Short
+fun uniffi_celengan_core_checksum_method_celengancore_presign_image(
+): Short
+fun uniffi_celengan_core_checksum_method_celengancore_save_local_image(
+): Short
 fun uniffi_celengan_core_checksum_method_celengancore_set_api_url(
+): Short
+fun uniffi_celengan_core_checksum_method_celengancore_set_bank_cover(
 ): Short
 fun uniffi_celengan_core_checksum_method_celengancore_sign_in(
 ): Short
@@ -805,6 +823,8 @@ fun uniffi_celengan_core_checksum_method_celengancore_transactions(
 fun uniffi_celengan_core_checksum_method_celengancore_update_bank(
 ): Short
 fun uniffi_celengan_core_checksum_method_celengancore_update_tx_note(
+): Short
+fun uniffi_celengan_core_checksum_method_celengancore_upload_image(
 ): Short
 fun uniffi_celengan_core_checksum_constructor_celengancore_new(
 ): Short
@@ -861,9 +881,9 @@ internal interface UniffiLib : Library {
 ): Pointer
 fun uniffi_celengan_core_fn_free_celengancore(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-fun uniffi_celengan_core_fn_constructor_celengancore_new(`dbPath`: RustBuffer.ByValue,`apiUrl`: RustBuffer.ByValue,`authUrl`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+fun uniffi_celengan_core_fn_constructor_celengancore_new(`dbPath`: RustBuffer.ByValue,`apiUrl`: RustBuffer.ByValue,`authUrl`: RustBuffer.ByValue,`functionsUrl`: RustBuffer.ByValue,`imagesDir`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Pointer
-fun uniffi_celengan_core_fn_method_celengancore_add_transaction(`ptr`: Pointer,`bankId`: RustBuffer.ByValue,`kind`: RustBuffer.ByValue,`amount`: Long,`note`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+fun uniffi_celengan_core_fn_method_celengancore_add_transaction(`ptr`: Pointer,`bankId`: RustBuffer.ByValue,`kind`: RustBuffer.ByValue,`amount`: Long,`note`: RustBuffer.ByValue,`attachmentKey`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_celengan_core_fn_method_celengancore_api_url(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
@@ -879,10 +899,18 @@ fun uniffi_celengan_core_fn_method_celengancore_delete_transaction(`ptr`: Pointe
 ): Unit
 fun uniffi_celengan_core_fn_method_celengancore_last_synced_seq(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): Long
+fun uniffi_celengan_core_fn_method_celengancore_local_image_path(`ptr`: Pointer,`key`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 fun uniffi_celengan_core_fn_method_celengancore_pending_count(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): Int
+fun uniffi_celengan_core_fn_method_celengancore_presign_image(`ptr`: Pointer,`key`: RustBuffer.ByValue,
+): Long
+fun uniffi_celengan_core_fn_method_celengancore_save_local_image(`ptr`: Pointer,`key`: RustBuffer.ByValue,`bytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 fun uniffi_celengan_core_fn_method_celengancore_set_api_url(`ptr`: Pointer,`url`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
+fun uniffi_celengan_core_fn_method_celengancore_set_bank_cover(`ptr`: Pointer,`id`: RustBuffer.ByValue,`coverKey`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 fun uniffi_celengan_core_fn_method_celengancore_sign_in(`ptr`: Pointer,`email`: RustBuffer.ByValue,`password`: RustBuffer.ByValue,
 ): Long
 fun uniffi_celengan_core_fn_method_celengancore_sign_out(`ptr`: Pointer,
@@ -897,6 +925,8 @@ fun uniffi_celengan_core_fn_method_celengancore_update_bank(`ptr`: Pointer,`id`:
 ): RustBuffer.ByValue
 fun uniffi_celengan_core_fn_method_celengancore_update_tx_note(`ptr`: Pointer,`id`: RustBuffer.ByValue,`note`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+fun uniffi_celengan_core_fn_method_celengancore_upload_image(`ptr`: Pointer,`folder`: RustBuffer.ByValue,`filename`: RustBuffer.ByValue,`bytes`: RustBuffer.ByValue,`contentType`: RustBuffer.ByValue,
+): Long
 fun ffi_celengan_core_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun ffi_celengan_core_rustbuffer_from_bytes(`bytes`: ForeignBytes.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1023,7 +1053,7 @@ private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
 }
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
-    if (lib.uniffi_celengan_core_checksum_method_celengancore_add_transaction() != 6709.toShort()) {
+    if (lib.uniffi_celengan_core_checksum_method_celengancore_add_transaction() != 37050.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_celengan_core_checksum_method_celengancore_api_url() != 58283.toShort()) {
@@ -1047,10 +1077,22 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_celengan_core_checksum_method_celengancore_last_synced_seq() != 23344.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_celengan_core_checksum_method_celengancore_local_image_path() != 7880.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_celengan_core_checksum_method_celengancore_pending_count() != 31853.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_celengan_core_checksum_method_celengancore_presign_image() != 35684.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_celengan_core_checksum_method_celengancore_save_local_image() != 34613.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_celengan_core_checksum_method_celengancore_set_api_url() != 23464.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_celengan_core_checksum_method_celengancore_set_bank_cover() != 4807.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_celengan_core_checksum_method_celengancore_sign_in() != 61264.toShort()) {
@@ -1074,7 +1116,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_celengan_core_checksum_method_celengancore_update_tx_note() != 28195.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_celengan_core_checksum_constructor_celengancore_new() != 30260.toShort()) {
+    if (lib.uniffi_celengan_core_checksum_method_celengancore_upload_image() != 25586.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_celengan_core_checksum_constructor_celengancore_new() != 61779.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -1386,6 +1431,25 @@ public object FfiConverterString: FfiConverter<String, RustBuffer.ByValue> {
     }
 }
 
+/**
+ * @suppress
+ */
+public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
+    override fun read(buf: ByteBuffer): ByteArray {
+        val len = buf.getInt()
+        val byteArr = ByteArray(len)
+        buf.get(byteArr)
+        return byteArr
+    }
+    override fun allocationSize(value: ByteArray): ULong {
+        return 4UL + value.size.toULong()
+    }
+    override fun write(value: ByteArray, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        buf.put(value)
+    }
+}
+
 
 // This template implements a class for working with a Rust struct via a Pointer/Arc<T>
 // to the live Rust struct on the other side of the FFI.
@@ -1487,7 +1551,7 @@ public object FfiConverterString: FfiConverter<String, RustBuffer.ByValue> {
 
 public interface CelenganCoreInterface {
     
-    fun `addTransaction`(`bankId`: kotlin.String, `kind`: TxKind, `amount`: kotlin.Long, `note`: kotlin.String?): Tx
+    fun `addTransaction`(`bankId`: kotlin.String, `kind`: TxKind, `amount`: kotlin.Long, `note`: kotlin.String?, `attachmentKey`: kotlin.String?): Tx
     
     fun `apiUrl`(): kotlin.String
     
@@ -1503,9 +1567,17 @@ public interface CelenganCoreInterface {
     
     fun `lastSyncedSeq`(): kotlin.Long
     
+    fun `localImagePath`(`key`: kotlin.String): kotlin.String?
+    
     fun `pendingCount`(): kotlin.UInt
     
+    suspend fun `presignImage`(`key`: kotlin.String): kotlin.String
+    
+    fun `saveLocalImage`(`key`: kotlin.String, `bytes`: kotlin.ByteArray): kotlin.String
+    
     fun `setApiUrl`(`url`: kotlin.String)
+    
+    fun `setBankCover`(`id`: kotlin.String, `coverKey`: kotlin.String?): Bank
     
     suspend fun `signIn`(`email`: kotlin.String, `password`: kotlin.String): Account
     
@@ -1520,6 +1592,8 @@ public interface CelenganCoreInterface {
     fun `updateBank`(`id`: kotlin.String, `name`: kotlin.String, `targetAmount`: kotlin.Long, `initialBalance`: kotlin.Long, `currency`: kotlin.String, `planAmount`: kotlin.Long, `planFrequency`: PlanKind): Bank
     
     fun `updateTxNote`(`id`: kotlin.String, `note`: kotlin.String?): Tx
+    
+    suspend fun `uploadImage`(`folder`: kotlin.String, `filename`: kotlin.String, `bytes`: kotlin.ByteArray, `contentType`: kotlin.String): ImageRef
     
     companion object
 }
@@ -1542,11 +1616,11 @@ open class CelenganCore: Disposable, AutoCloseable, CelenganCoreInterface
         this.pointer = null
         this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
     }
-    constructor(`dbPath`: kotlin.String, `apiUrl`: kotlin.String, `authUrl`: kotlin.String) :
+    constructor(`dbPath`: kotlin.String, `apiUrl`: kotlin.String, `authUrl`: kotlin.String, `functionsUrl`: kotlin.String, `imagesDir`: kotlin.String) :
         this(
     uniffiRustCallWithError(CoreException) { _status ->
     UniffiLib.INSTANCE.uniffi_celengan_core_fn_constructor_celengancore_new(
-        FfiConverterString.lower(`dbPath`),FfiConverterString.lower(`apiUrl`),FfiConverterString.lower(`authUrl`),_status)
+        FfiConverterString.lower(`dbPath`),FfiConverterString.lower(`apiUrl`),FfiConverterString.lower(`authUrl`),FfiConverterString.lower(`functionsUrl`),FfiConverterString.lower(`imagesDir`),_status)
 }
     )
 
@@ -1614,12 +1688,12 @@ open class CelenganCore: Disposable, AutoCloseable, CelenganCoreInterface
     }
 
     
-    @Throws(CoreException::class)override fun `addTransaction`(`bankId`: kotlin.String, `kind`: TxKind, `amount`: kotlin.Long, `note`: kotlin.String?): Tx {
+    @Throws(CoreException::class)override fun `addTransaction`(`bankId`: kotlin.String, `kind`: TxKind, `amount`: kotlin.Long, `note`: kotlin.String?, `attachmentKey`: kotlin.String?): Tx {
             return FfiConverterTypeTx.lift(
     callWithPointer {
     uniffiRustCallWithError(CoreException) { _status ->
     UniffiLib.INSTANCE.uniffi_celengan_core_fn_method_celengancore_add_transaction(
-        it, FfiConverterString.lower(`bankId`),FfiConverterTypeTxKind.lower(`kind`),FfiConverterLong.lower(`amount`),FfiConverterOptionalString.lower(`note`),_status)
+        it, FfiConverterString.lower(`bankId`),FfiConverterTypeTxKind.lower(`kind`),FfiConverterLong.lower(`amount`),FfiConverterOptionalString.lower(`note`),FfiConverterOptionalString.lower(`attachmentKey`),_status)
 }
     }
     )
@@ -1712,12 +1786,58 @@ open class CelenganCore: Disposable, AutoCloseable, CelenganCoreInterface
     }
     
 
+    override fun `localImagePath`(`key`: kotlin.String): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_celengan_core_fn_method_celengancore_local_image_path(
+        it, FfiConverterString.lower(`key`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `pendingCount`(): kotlin.UInt {
             return FfiConverterUInt.lift(
     callWithPointer {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_celengan_core_fn_method_celengancore_pending_count(
         it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(CoreException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `presignImage`(`key`: kotlin.String) : kotlin.String {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_celengan_core_fn_method_celengancore_presign_image(
+                thisPtr,
+                FfiConverterString.lower(`key`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_celengan_core_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_celengan_core_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_celengan_core_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterString.lift(it) },
+        // Error FFI converter
+        CoreException.ErrorHandler,
+    )
+    }
+
+    
+    @Throws(CoreException::class)override fun `saveLocalImage`(`key`: kotlin.String, `bytes`: kotlin.ByteArray): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_celengan_core_fn_method_celengancore_save_local_image(
+        it, FfiConverterString.lower(`key`),FfiConverterByteArray.lower(`bytes`),_status)
 }
     }
     )
@@ -1734,6 +1854,19 @@ open class CelenganCore: Disposable, AutoCloseable, CelenganCoreInterface
 }
     }
     
+    
+
+    
+    @Throws(CoreException::class)override fun `setBankCover`(`id`: kotlin.String, `coverKey`: kotlin.String?): Bank {
+            return FfiConverterTypeBank.lift(
+    callWithPointer {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.INSTANCE.uniffi_celengan_core_fn_method_celengancore_set_bank_cover(
+        it, FfiConverterString.lower(`id`),FfiConverterOptionalString.lower(`coverKey`),_status)
+}
+    }
+    )
+    }
     
 
     
@@ -1859,6 +1992,27 @@ open class CelenganCore: Disposable, AutoCloseable, CelenganCoreInterface
     )
     }
     
+
+    
+    @Throws(CoreException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `uploadImage`(`folder`: kotlin.String, `filename`: kotlin.String, `bytes`: kotlin.ByteArray, `contentType`: kotlin.String) : ImageRef {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_celengan_core_fn_method_celengancore_upload_image(
+                thisPtr,
+                FfiConverterString.lower(`folder`),FfiConverterString.lower(`filename`),FfiConverterByteArray.lower(`bytes`),FfiConverterString.lower(`contentType`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_celengan_core_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_celengan_core_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_celengan_core_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterTypeImageRef.lift(it) },
+        // Error FFI converter
+        CoreException.ErrorHandler,
+    )
+    }
 
     
 
@@ -2014,6 +2168,38 @@ public object FfiConverterTypeBank: FfiConverterRustBuffer<Bank> {
 
 
 
+data class ImageRef (
+    var `key`: kotlin.String, 
+    var `url`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeImageRef: FfiConverterRustBuffer<ImageRef> {
+    override fun read(buf: ByteBuffer): ImageRef {
+        return ImageRef(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: ImageRef) = (
+            FfiConverterString.allocationSize(value.`key`) +
+            FfiConverterString.allocationSize(value.`url`)
+    )
+
+    override fun write(value: ImageRef, buf: ByteBuffer) {
+            FfiConverterString.write(value.`key`, buf)
+            FfiConverterString.write(value.`url`, buf)
+    }
+}
+
+
+
 data class SyncReport (
     var `pushed`: kotlin.UInt, 
     var `pulled`: kotlin.UInt, 
@@ -2064,6 +2250,7 @@ data class Tx (
     var `kind`: TxKind, 
     var `amount`: kotlin.Long, 
     var `note`: kotlin.String?, 
+    var `attachmentKey`: kotlin.String?, 
     var `occurredAt`: kotlin.String, 
     var `createdAt`: kotlin.String, 
     var `updatedAt`: kotlin.String, 
@@ -2086,6 +2273,7 @@ public object FfiConverterTypeTx: FfiConverterRustBuffer<Tx> {
             FfiConverterTypeTxKind.read(buf),
             FfiConverterLong.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
@@ -2101,6 +2289,7 @@ public object FfiConverterTypeTx: FfiConverterRustBuffer<Tx> {
             FfiConverterTypeTxKind.allocationSize(value.`kind`) +
             FfiConverterLong.allocationSize(value.`amount`) +
             FfiConverterOptionalString.allocationSize(value.`note`) +
+            FfiConverterOptionalString.allocationSize(value.`attachmentKey`) +
             FfiConverterString.allocationSize(value.`occurredAt`) +
             FfiConverterString.allocationSize(value.`createdAt`) +
             FfiConverterString.allocationSize(value.`updatedAt`) +
@@ -2115,6 +2304,7 @@ public object FfiConverterTypeTx: FfiConverterRustBuffer<Tx> {
             FfiConverterTypeTxKind.write(value.`kind`, buf)
             FfiConverterLong.write(value.`amount`, buf)
             FfiConverterOptionalString.write(value.`note`, buf)
+            FfiConverterOptionalString.write(value.`attachmentKey`, buf)
             FfiConverterString.write(value.`occurredAt`, buf)
             FfiConverterString.write(value.`createdAt`, buf)
             FfiConverterString.write(value.`updatedAt`, buf)

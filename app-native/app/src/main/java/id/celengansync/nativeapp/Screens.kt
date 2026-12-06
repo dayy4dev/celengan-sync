@@ -1,5 +1,9 @@
 package id.celengansync.nativeapp
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -7,6 +11,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -16,8 +22,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -31,6 +39,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -43,17 +52,30 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import coil3.compose.AsyncImage
 import kotlinx.coroutines.launch
 import uniffi.celengan_core.Bank
 import uniffi.celengan_core.PlanKind
 import uniffi.celengan_core.Tx
 import uniffi.celengan_core.TxKind
+
+private fun bankRef(bank: Bank) = BankRef(
+    targetAmount = bank.targetAmount,
+    currency = bank.currency,
+    planAmount = bank.planAmount,
+    planFrequency = bank.planFrequency,
+)
 
 @Composable
 fun AppRoot(store: AppStore) {
@@ -74,7 +96,7 @@ fun AppRoot(store: AppStore) {
                     containerColor = Accent,
                     contentColor = Color.White,
                     shape = CircleShape,
-                ) { Text("+", fontSize = 24.sp, fontWeight = FontWeight.Medium) }
+                ) { Text("+", fontSize = 26.sp, fontWeight = FontWeight.Light) }
             }
         },
     ) { padding ->
@@ -104,11 +126,12 @@ fun AppRoot(store: AppStore) {
 
     if (showCreate) {
         BankEditorDialog(
+            store = store,
             initial = null,
             onDismiss = { showCreate = false },
-            onSave = { name, target, initial, currency, planAmount, plan ->
+            onSave = { name, target, initial, currency, planAmount, plan, cover, _ ->
                 scope.launch {
-                    store.createBank(name, target, initial, currency, planAmount, plan)
+                    store.createBank(name, target, initial, currency, planAmount, plan, cover)
                     showCreate = false
                 }
             },
@@ -117,11 +140,23 @@ fun AppRoot(store: AppStore) {
 
     editing?.let { bank ->
         BankEditorDialog(
+            store = store,
             initial = bank,
             onDismiss = { editing = null },
-            onSave = { name, target, initial, currency, planAmount, plan ->
+            onSave = { name, target, initial, currency, planAmount, plan, cover, clearCover ->
                 scope.launch {
-                    store.updateBank(bank.id, name, target, initial, currency, planAmount, plan)
+                    store.updateBank(
+                        id = bank.id,
+                        name = name,
+                        target = target,
+                        initial = initial,
+                        currency = currency,
+                        planAmount = planAmount,
+                        planFrequency = plan,
+                        coverUri = cover,
+                        keepCover = bank.coverImageKey,
+                        clearCover = clearCover,
+                    )
                     editing = null
                 }
             },
@@ -131,6 +166,11 @@ fun AppRoot(store: AppStore) {
     if (showSettings) {
         SettingsSheet(store = store, onClose = { showSettings = false })
     }
+}
+
+@Composable
+private fun LogoMark(size: Int = 34) {
+    Box(Modifier.size(size.dp).clip(CircleShape).background(Accent))
 }
 
 @Composable
@@ -146,18 +186,18 @@ private fun AuthScreen(store: AppStore) {
         verticalArrangement = Arrangement.Center,
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(34.dp).clip(CircleShape).background(Accent))
+            LogoMark()
             Spacer(Modifier.width(10.dp))
             Column {
                 Text("Celengan Sync", fontSize = 22.sp, fontWeight = FontWeight.Bold)
                 Text(
                     "Pencatat tabungan offline dengan sinkronisasi cloud",
-                    fontSize = 12.sp,
+                    fontSize = 11.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(26.dp))
         SectionCard {
             Text("Masuk ke Akun Tabungan", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
             Spacer(Modifier.height(4.dp))
@@ -174,6 +214,7 @@ private fun AuthScreen(store: AppStore) {
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
                 modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
             )
             Spacer(Modifier.height(10.dp))
             OutlinedTextField(
@@ -184,6 +225,7 @@ private fun AuthScreen(store: AppStore) {
                 visualTransformation = PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                 modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
             )
             if (signUpMode) {
                 Spacer(Modifier.height(10.dp))
@@ -193,6 +235,7 @@ private fun AuthScreen(store: AppStore) {
                     label = { Text("Nama (opsional)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
                 )
             }
             Spacer(Modifier.height(14.dp))
@@ -204,21 +247,27 @@ private fun AuthScreen(store: AppStore) {
                     }
                 },
                 enabled = !store.busy && email.isNotBlank(),
-                modifier = Modifier.fillMaxWidth().height(48.dp),
+                modifier = Modifier.fillMaxWidth().height(50.dp),
                 shape = CircleShape,
                 colors = ButtonDefaults.buttonColors(containerColor = InkLight, contentColor = Color.White),
             ) {
-                Text(if (store.busy) "Memproses..." else "Masuk dan Sinkronkan", fontWeight = FontWeight.SemiBold)
+                Text(
+                    if (store.busy) "Memproses..." else "Masuk dan Sinkronkan",
+                    fontWeight = FontWeight.SemiBold,
+                )
             }
             Spacer(Modifier.height(6.dp))
             TextButton(onClick = { signUpMode = !signUpMode }) {
-                Text(if (signUpMode) "Sudah punya akun? Masuk" else "Belum punya akun? Daftar di sini", fontSize = 12.sp)
+                Text(
+                    if (signUpMode) "Sudah punya akun? Masuk" else "Belum punya akun? Daftar di sini",
+                    fontSize = 12.sp,
+                )
             }
             store.banner?.let {
                 Text(it, color = Color(0xFFB91C1C), fontSize = 12.sp)
             }
         }
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(14.dp))
         Text(
             "Kata sandi boleh kosong untuk akun uji yang diizinkan server.",
             fontSize = 11.sp,
@@ -237,30 +286,25 @@ private fun HomeScreen(store: AppStore, onOpen: (String) -> Unit, onSettings: ()
     val shown = if (tab == 0) running else achieved
     val total = store.banks.sumOf { it.balance }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 18.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 8.dp),
+            modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            LogoMark(30)
+            Spacer(Modifier.width(8.dp))
             Column(Modifier.weight(1f)) {
-                Text("Celengan Sync", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                Text("Celengan Sync", fontSize = 18.sp, fontWeight = FontWeight.Bold)
                 Text(
-                    "Pencatat tabungan offline dengan sinkronisasi cloud",
-                    fontSize = 11.sp,
+                    "Sinkron offline-first",
+                    fontSize = 10.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            TextButton(onClick = { scope.launch { store.syncNow() } }) {
-                Text(
-                    when (store.phase) {
-                        SyncPhase.WORKING -> "Menyinkron..."
-                        SyncPhase.ERROR -> "Gagal sinkron"
-                        SyncPhase.IDLE -> if (store.pending > 0) "Tersinkron (${store.pending} antrean)" else "Tersinkron"
-                    },
-                    fontSize = 11.sp,
-                )
+            SyncChip(phase = store.phase, pending = store.pending) { scope.launch { store.syncNow() } }
+            TextButton(onClick = onSettings, contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp)) {
+                Text("Setelan", fontSize = 11.sp)
             }
-            TextButton(onClick = onSettings) { Text("Setelan", fontSize = 11.sp) }
         }
 
         store.banner?.let { message ->
@@ -269,7 +313,7 @@ private fun HomeScreen(store: AppStore, onOpen: (String) -> Unit, onSettings: ()
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
                     .background(Color(0xFFFEE2E2))
-                    .padding(12.dp),
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(message, fontSize = 11.sp, color = Color(0xFF991B1B), modifier = Modifier.weight(1f))
@@ -279,13 +323,19 @@ private fun HomeScreen(store: AppStore, onOpen: (String) -> Unit, onSettings: ()
         }
 
         SectionCard {
-            Text("Total tabungan terkumpul", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Spacer(Modifier.height(4.dp))
-            Text(Currencies.money(total, "IDR"), fontSize = 28.sp, fontWeight = FontWeight.Bold)
+            Text("Total tabungan terkumpul", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(2.dp))
+            Text(Currencies.money(total, "IDR"), fontSize = 30.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(12.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
-                RowStat("Berlangsung", "${running.size} celengan")
-                RowStat("Tercapai", "${achieved.size} celengan")
+            Row(horizontalArrangement = Arrangement.spacedBy(28.dp)) {
+                Column {
+                    Text("Berlangsung", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("${running.size} celengan", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Column {
+                    Text("Tercapai", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("${achieved.size} celengan", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF16A34A))
+                }
             }
         }
 
@@ -296,6 +346,7 @@ private fun HomeScreen(store: AppStore, onOpen: (String) -> Unit, onSettings: ()
                     selected = tab == index,
                     onClick = { tab = index },
                     label = { Text(label, fontSize = 12.sp) },
+                    shape = CircleShape,
                 )
             }
         }
@@ -303,46 +354,191 @@ private fun HomeScreen(store: AppStore, onOpen: (String) -> Unit, onSettings: ()
         if (shown.isEmpty()) {
             EmptyState(
                 if (tab == 0) "Belum ada celengan yang sedang berjalan." else "Belum ada celengan yang tercapai.",
-                "Tekan tombol + untuk mulai",
+                if (tab == 0) "Tekan + untuk mulai menabung." else "Teruskan setoranmu hingga 100%.",
             )
         } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(shown, key = { it.id }) { bank -> BankCard(bank) { onOpen(bank.id) } }
-                item { Spacer(Modifier.height(80.dp)) }
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                items(shown, key = { it.id }) { bank ->
+                    if (store.cardLayout == CardLayout.PHOTO) {
+                        BankCardPhoto(store, bank) { onOpen(bank.id) }
+                    } else {
+                        BankCardCompact(store, bank) { onOpen(bank.id) }
+                    }
+                }
+                item { Spacer(Modifier.height(84.dp)) }
             }
         }
     }
 }
 
 @Composable
-private fun BankCard(bank: Bank, onClick: () -> Unit) {
+private fun SyncChip(phase: SyncPhase, pending: Int, onClick: () -> Unit) {
+    val (label, tint) = when (phase) {
+        SyncPhase.WORKING -> "Menyinkron..." to Accent
+        SyncPhase.ERROR -> "Gagal sinkron" to Color(0xFFB91C1C)
+        SyncPhase.IDLE -> if (pending > 0) "$pending antrean" to Accent else "Tersinkron" to Color(0xFF16A34A)
+    }
+    Row(
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(tint.copy(alpha = 0.12f))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(6.dp).clip(CircleShape).background(tint))
+        Spacer(Modifier.width(6.dp))
+        Text(label, fontSize = 10.sp, color = tint, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun BankCardPhoto(store: AppStore, bank: Bank, onClick: () -> Unit) {
     val style = Progress.style(bank.balance, bank.targetAmount)
+    val goal = estimateGoal(bank.balance, bankRef(bank))
+    val cover = store.imageModel(bank.coverImageKey)
+
+    Card(
+        onClick = onClick,
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(MaterialTheme.colorScheme.surfaceVariant)) {
+            if (cover != null) {
+                AsyncImage(
+                    model = cover,
+                    contentDescription = "Foto tujuan ${bank.name}",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(
+                        bank.name.take(2).uppercase(),
+                        fontSize = 30.sp,
+                        fontWeight = FontWeight.Light,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(bank.currency, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.BottomCenter)
+                    .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0x99000000))))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    bank.name,
+                    color = Color.White,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 15.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Pill(
+                    text = if (bank.balance < 0) "Minus" else "${style.pct}%",
+                    background = Color(style.indicator),
+                    foreground = Color.White,
+                )
+            }
+        }
+        Column(Modifier.padding(16.dp)) {
+            Text(
+                Currencies.money(bank.balance, bank.currency),
+                fontSize = 20.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                "dari ${Currencies.money(bank.targetAmount, bank.currency)}",
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(10.dp))
+            ProgressBar(style.pct, style.track, style.indicator)
+            Spacer(Modifier.height(8.dp))
+            Text(goal.remainingText, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            goal.etaText?.let {
+                Text(it, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (bank.pendingSync) {
+                Spacer(Modifier.height(6.dp))
+                Text("Menunggu sinkron", fontSize = 10.sp, color = Accent)
+            }
+        }
+    }
+}
+
+@Composable
+private fun BankCardCompact(store: AppStore, bank: Bank, onClick: () -> Unit) {
+    val style = Progress.style(bank.balance, bank.targetAmount)
+    val goal = estimateGoal(bank.balance, bankRef(bank))
+    val cover = store.imageModel(bank.coverImageKey)
+
     Card(
         onClick = onClick,
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.padding(16.dp)) {
+        Column(Modifier.padding(14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                InitialBadge(bank.name)
+                Box(
+                    Modifier.size(56.dp).clip(RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.surface),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (cover != null) {
+                        AsyncImage(
+                            model = cover,
+                            contentDescription = "Foto tujuan ${bank.name}",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        Text(
+                            bank.name.take(2).uppercase(),
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
-                    Text(bank.name, fontWeight = FontWeight.SemiBold)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            bank.name,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Pill(
+                            text = if (bank.balance < 0) "Minus" else "${style.pct}%",
+                            background = Color(style.indicator),
+                            foreground = Color.White,
+                        )
+                    }
+                    Spacer(Modifier.height(2.dp))
                     Text(
                         "${Currencies.money(bank.balance, bank.currency)} dari ${Currencies.money(bank.targetAmount, bank.currency)}",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                Text("${style.pct}%", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color(style.indicator))
             }
             Spacer(Modifier.height(10.dp))
             ProgressBar(style.pct, style.track, style.indicator)
-            if (bank.pendingSync) {
-                Spacer(Modifier.height(8.dp))
-                Text("Menunggu sinkron", fontSize = 10.sp, color = Accent)
-            }
+            Spacer(Modifier.height(6.dp))
+            Text(goal.etaText ?: goal.remainingText, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
@@ -360,13 +556,16 @@ private fun DetailScreen(
     var confirmDeleteBank by remember { mutableStateOf(false) }
     var editingTx by remember { mutableStateOf<Tx?>(null) }
     var deletingTx by remember { mutableStateOf<Tx?>(null) }
+    var previewKey by remember { mutableStateOf<String?>(null) }
 
     val style = Progress.style(bank.balance, bank.targetAmount)
+    val goal = estimateGoal(bank.balance, bankRef(bank))
     val rows = store.transactionsFor(bank.id)
+    val cover = store.imageModel(bank.coverImageKey)
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 18.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             TextButton(onClick = onBack) { Text("< Kembali", fontSize = 12.sp) }
@@ -377,50 +576,118 @@ private fun DetailScreen(
             }
         }
 
-        SectionCard {
-            Text(bank.name, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(2.dp))
-            Text(
-                "${Currencies.money(bank.balance, bank.currency)} dari ${Currencies.money(bank.targetAmount, bank.currency)}",
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.height(10.dp))
-            ProgressBar(style.pct, style.track, style.indicator)
-            Spacer(Modifier.height(6.dp))
-            Text("${style.pct}% tercapai", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-
-        Spacer(Modifier.height(10.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Button(
-                onClick = { txKind = TxKind.DEPOSIT },
-                modifier = Modifier.weight(1f).height(44.dp),
-                shape = CircleShape,
-                colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Color.White),
-            ) { Text("Setor", fontSize = 13.sp) }
-            Button(
-                onClick = { txKind = TxKind.WITHDRAWAL },
-                modifier = Modifier.weight(1f).height(44.dp),
-                shape = CircleShape,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                    contentColor = MaterialTheme.colorScheme.onSurface,
-                ),
-            ) { Text("Tarik", fontSize = 13.sp) }
-        }
-
-        Spacer(Modifier.height(12.dp))
-        Text("Riwayat transaksi", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        if (rows.isEmpty()) {
-            EmptyState("Belum ada transaksi", "Setor atau tarik dana untuk mulai")
-        } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(rows, key = { it.id }) { tx ->
-                    TxRow(tx = tx, currency = bank.currency, onClick = { editingTx = tx }, onLongClick = { deletingTx = tx })
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    if (cover != null) {
+                        AsyncImage(
+                            model = cover,
+                            contentDescription = "Foto tujuan ${bank.name}",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f),
+                        )
+                    }
+                    Column(Modifier.padding(18.dp)) {
+                        Text(bank.name, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            Currencies.money(bank.balance, bank.currency),
+                            fontSize = 26.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            "dari ${Currencies.money(bank.targetAmount, bank.currency)} · ${style.pct}% tercapai",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        ProgressBar(style.pct, style.track, style.indicator)
+                        Spacer(Modifier.height(8.dp))
+                        Text(goal.remainingText, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        goal.etaText?.let {
+                            Text(it, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
                 }
-                item { Spacer(Modifier.height(80.dp)) }
             }
+
+            item {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(
+                        onClick = { txKind = TxKind.DEPOSIT },
+                        modifier = Modifier.weight(1f).height(46.dp),
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Color.White),
+                    ) { Text("Setor", fontSize = 13.sp) }
+                    Button(
+                        onClick = { txKind = TxKind.WITHDRAWAL },
+                        modifier = Modifier.weight(1f).height(46.dp),
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                        ),
+                    ) { Text("Tarik", fontSize = 13.sp) }
+                }
+            }
+
+            if (bank.planAmount > 0 && bank.planFrequency != PlanKind.NONE) {
+                item {
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                store.addTransaction(
+                                    bank.id,
+                                    TxKind.DEPOSIT,
+                                    bank.planAmount,
+                                    "Setoran rencana",
+                                    null,
+                                )
+                            }
+                        },
+                        shape = CircleShape,
+                        modifier = Modifier.fillMaxWidth().height(44.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Accent.copy(alpha = 0.12f),
+                            contentColor = Accent,
+                        ),
+                    ) {
+                        Text(
+                            "Setor cepat ${Currencies.money(bank.planAmount, bank.currency)} (${frequencyLabel(bank.planFrequency)})",
+                            fontSize = 12.sp,
+                        )
+                    }
+                }
+            }
+
+            item {
+                Text(
+                    "Riwayat transaksi",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+            }
+
+            if (rows.isEmpty()) {
+                item { EmptyState("Belum ada transaksi", "Setor atau tarik dana untuk mulai") }
+            } else {
+                items(rows, key = { it.id }) { tx ->
+                    TxRow(
+                        tx = tx,
+                        currency = bank.currency,
+                        model = store.imageModel(tx.attachmentKey),
+                        onClick = { editingTx = tx },
+                        onPreview = { previewKey = tx.attachmentKey },
+                        onDelete = { deletingTx = tx },
+                    )
+                }
+            }
+            item { Spacer(Modifier.height(36.dp)) }
         }
     }
 
@@ -429,9 +696,9 @@ private fun DetailScreen(
             kind = kind,
             currency = bank.currency,
             onDismiss = { txKind = null },
-            onSave = { amount, note ->
+            onSave = { amount, note, receipt ->
                 scope.launch {
-                    store.addTransaction(bank.id, kind, amount, note)
+                    store.addTransaction(bank.id, kind, amount, note, receipt)
                     txKind = null
                 }
             },
@@ -480,10 +747,21 @@ private fun DetailScreen(
             dismissButton = { TextButton(onClick = { confirmDeleteBank = false }) { Text("Batal") } },
         )
     }
+
+    previewKey?.let { key ->
+        ImageViewerDialog(model = store.imageModel(key), onDismiss = { previewKey = null })
+    }
 }
 
 @Composable
-private fun TxRow(tx: Tx, currency: String, onClick: () -> Unit, onLongClick: () -> Unit) {
+private fun TxRow(
+    tx: Tx,
+    currency: String,
+    model: Any?,
+    onClick: () -> Unit,
+    onPreview: () -> Unit,
+    onDelete: () -> Unit,
+) {
     val deposit = tx.kind == TxKind.DEPOSIT
     Row(
         modifier = Modifier
@@ -491,16 +769,31 @@ private fun TxRow(tx: Tx, currency: String, onClick: () -> Unit, onLongClick: ()
             .clip(RoundedCornerShape(14.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
+            .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (model != null) {
+            Box(
+                Modifier.size(44.dp).clip(RoundedCornerShape(10.dp)).clickable(onClick = onPreview),
+            ) {
+                AsyncImage(
+                    model = model,
+                    contentDescription = "Bukti transaksi",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+        }
         Column(Modifier.weight(1f)) {
             Text(
-                (tx.note?.takeIf { it.isNotBlank() } ?: if (deposit) "Setoran" else "Penarikan"),
+                tx.note?.takeIf { it.isNotBlank() } ?: if (deposit) "Setoran" else "Penarikan",
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
-            Text(relativeDate(tx.occurredAt), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(relativeDate(tx.occurredAt), fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Text(
             (if (deposit) "+" else "-") + Currencies.money(tx.amount, currency),
@@ -508,107 +801,271 @@ private fun TxRow(tx: Tx, currency: String, onClick: () -> Unit, onLongClick: ()
             fontWeight = FontWeight.SemiBold,
             fontSize = 13.sp,
         )
-        Spacer(Modifier.width(6.dp))
-        TextButton(onClick = onLongClick) { Text("x", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        TextButton(onClick = onDelete, contentPadding = androidx.compose.foundation.layout.PaddingValues(6.dp)) {
+            Text("x", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun ImageViewerDialog(model: Any?, onDismiss: () -> Unit) {
+    if (model == null) {
+        onDismiss()
+        return
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Tutup") } },
+        text = {
+            AsyncImage(
+                model = model,
+                contentDescription = "Pratinjau gambar",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxWidth().aspectRatio(3f / 4f),
+            )
+        },
+    )
+}
+
+@Composable
+private fun ImagePicker(
+    label: String,
+    model: Any?,
+    onPick: () -> Unit,
+    onClear: (() -> Unit)? = null,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(MaterialTheme.colorScheme.surface)
+            .clickable(onClick = onPick)
+            .padding(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.size(52.dp).clip(RoundedCornerShape(10.dp)).background(MaterialTheme.colorScheme.surfaceVariant),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (model != null) {
+                AsyncImage(
+                    model = model,
+                    contentDescription = label,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Text("+", fontSize = 18.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(label, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            Text(
+                if (model == null) "Ketuk untuk memilih foto" else "Ketuk untuk mengganti",
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (onClear != null) {
+            TextButton(onClick = onClear) { Text("Hapus", fontSize = 11.sp, color = Color(0xFFB91C1C)) }
+        }
     }
 }
 
 @Composable
 private fun BankEditorDialog(
+    store: AppStore,
     initial: Bank?,
     onDismiss: () -> Unit,
-    onSave: (String, Long, Long, String, Long, PlanKind) -> Unit,
+    onSave: (String, Long, Long, String, Long, PlanKind, Uri?, Boolean) -> Unit,
 ) {
     var name by remember { mutableStateOf(initial?.name ?: "") }
     var target by remember { mutableStateOf(initial?.targetAmount?.let { Currencies.plain(it) } ?: "") }
     var initialBalance by remember { mutableStateOf(initial?.initialBalance?.let { Currencies.plain(it) } ?: "") }
-    var planAmount by remember { mutableStateOf(initial?.planAmount?.takeIf { it > 0 }?.let { Currencies.plain(it) } ?: "") }
+    var planAmount by remember {
+        mutableStateOf(initial?.planAmount?.takeIf { it > 0 }?.let { Currencies.plain(it) } ?: "")
+    }
     var currency by remember { mutableStateOf(initial?.currency ?: "IDR") }
     var plan by remember { mutableStateOf(PlanLabels.of(initial?.planFrequency ?: PlanKind.NONE)) }
+    var coverUri by remember { mutableStateOf<Uri?>(null) }
+    var coverRemoved by remember { mutableStateOf(false) }
+    var showCurrencyPicker by remember { mutableStateOf(false) }
 
-    AlertDialog(
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) {
+            coverUri = uri
+            coverRemoved = false
+        }
+    }
+
+    val existingCover = if (coverRemoved) null else store.imageModel(initial?.coverImageKey)
+    val coverModel: Any? = coverUri ?: existingCover
+
+    Dialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (initial == null) "Buat Celengan" else "Ubah Celengan") },
-        text = {
-            Column {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("Nama celengan") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(0.94f).fillMaxHeight(0.92f),
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.background,
+        ) {
+            Column(Modifier.fillMaxSize().padding(20.dp)) {
+                Text(
+                    if (initial == null) "Buat Celengan" else "Ubah Celengan",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
                 )
-                Spacer(Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = target,
-                    onValueChange = { target = Currencies.plain(Currencies.parse(it)) },
-                    label = { Text("Target") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = initialBalance,
-                    onValueChange = { initialBalance = Currencies.plain(Currencies.parse(it)) },
-                    label = { Text("Saldo awal") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(8.dp))
-                Text("Mata uang", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                LazyColumn(Modifier.height(96.dp)) {
-                    items(Currencies.all) { meta ->
-                        Row(
-                            Modifier.fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable { currency = meta.code }
-                                .padding(vertical = 8.dp, horizontal = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(meta.label, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                            if (currency == meta.code) Text("dipilih", fontSize = 10.sp, color = Accent)
+                Spacer(Modifier.height(12.dp))
+                Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text("Nama celengan") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = target,
+                        onValueChange = { target = Currencies.plain(Currencies.parse(it)) },
+                        label = { Text("Target") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = initialBalance,
+                        onValueChange = { initialBalance = Currencies.plain(Currencies.parse(it)) },
+                        label = { Text("Saldo awal") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .clickable { showCurrencyPicker = true }
+                            .padding(horizontal = 12.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Mata uang", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(Currencies.of(currency).label, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        }
+                        Text("ganti", fontSize = 11.sp, color = Accent)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = planAmount,
+                        onValueChange = { planAmount = Currencies.plain(Currencies.parse(it)) },
+                        label = { Text("Rencana per periode (opsional)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        PlanLabels.entries.forEach { option ->
+                            FilterChip(
+                                selected = plan == option,
+                                onClick = { plan = option },
+                                label = { Text(option.label, fontSize = 10.sp) },
+                                shape = CircleShape,
+                            )
                         }
                     }
+                    Spacer(Modifier.height(10.dp))
+                    ImagePicker(
+                        label = "Foto tujuan (opsional)",
+                        model = coverModel,
+                        onPick = {
+                            picker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                            )
+                        },
+                        onClear = if (coverModel != null) {
+                            {
+                                coverUri = null
+                                coverRemoved = true
+                            }
+                        } else {
+                            null
+                        },
+                    )
+                    Spacer(Modifier.height(12.dp))
                 }
-                Spacer(Modifier.height(6.dp))
-                OutlinedTextField(
-                    value = planAmount,
-                    onValueChange = { planAmount = Currencies.plain(Currencies.parse(it)) },
-                    label = { Text("Rencana per periode (opsional)") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    PlanLabels.entries.forEach { option ->
-                        FilterChip(
-                            selected = plan == option,
-                            onClick = { plan = option },
-                            label = { Text(option.label, fontSize = 10.sp) },
-                        )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = onDismiss) { Text("Batal") }
+                    Spacer(Modifier.width(4.dp))
+                    Button(
+                        onClick = {
+                            onSave(
+                                name.trim(),
+                                Currencies.parse(target),
+                                Currencies.parse(initialBalance),
+                                currency,
+                                Currencies.parse(planAmount),
+                                if (Currencies.parse(planAmount) > 0) plan.kind else PlanKind.NONE,
+                                coverUri,
+                                coverRemoved,
+                            )
+                        },
+                        enabled = name.isNotBlank(),
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(containerColor = InkLight, contentColor = Color.White),
+                    ) { Text("Simpan Celengan", fontSize = 13.sp) }
+                }
+            }
+        }
+    }
+
+    if (showCurrencyPicker) {
+        CurrencyPickerDialog(
+            selected = currency,
+            onSelect = {
+                currency = it
+                showCurrencyPicker = false
+            },
+            onDismiss = { showCurrencyPicker = false },
+        )
+    }
+}
+
+@Composable
+private fun CurrencyPickerDialog(selected: String, onSelect: (String) -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Mata uang") },
+        text = {
+            Column {
+                Currencies.all.forEach { meta ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { onSelect(meta.code) }
+                            .padding(vertical = 10.dp, horizontal = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(meta.label, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                        if (meta.code == selected) {
+                            Text("dipilih", fontSize = 10.sp, color = Accent)
+                        }
                     }
                 }
             }
         },
-        confirmButton = {
-            TextButton(
-                onClick = {
-                    onSave(
-                        name.trim(),
-                        Currencies.parse(target),
-                        Currencies.parse(initialBalance),
-                        currency,
-                        Currencies.parse(planAmount),
-                        plan.kind,
-                    )
-                },
-                enabled = name.isNotBlank(),
-            ) { Text("Simpan Celengan") }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Batal") } },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Tutup") } },
     )
 }
 
@@ -617,11 +1074,16 @@ private fun TxDialog(
     kind: TxKind,
     currency: String,
     onDismiss: () -> Unit,
-    onSave: (Long, String?) -> Unit,
+    onSave: (Long, String?, Uri?) -> Unit,
 ) {
     var amount by remember { mutableStateOf("") }
     var note by remember { mutableStateOf("") }
+    var receipt by remember { mutableStateOf<Uri?>(null) }
     val presets = Currencies.of(currency).presets
+
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) receipt = uri
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -635,28 +1097,44 @@ private fun TxDialog(
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
                 )
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     presets.forEach { preset ->
                         TextButton(onClick = { amount = Currencies.plain(preset) }) {
                             Text(Currencies.money(preset, currency), fontSize = 10.sp)
                         }
                     }
                 }
-                Spacer(Modifier.height(4.dp))
                 OutlinedTextField(
                     value = note,
                     onValueChange = { note = it },
                     label = { Text("Catatan (opsional)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                )
+                Spacer(Modifier.height(8.dp))
+                ImagePicker(
+                    label = "Bukti transaksi (opsional)",
+                    model = receipt,
+                    onPick = {
+                        picker.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                        )
+                    },
+                    onClear = if (receipt != null) {
+                        { receipt = null }
+                    } else {
+                        null
+                    },
                 )
             }
         },
         confirmButton = {
             TextButton(
-                onClick = { onSave(Currencies.parse(amount), note) },
+                onClick = { onSave(Currencies.parse(amount), note, receipt) },
                 enabled = Currencies.parse(amount) > 0,
             ) { Text("Simpan Transaksi") }
         },
@@ -676,6 +1154,7 @@ private fun NoteDialog(tx: Tx, onDismiss: () -> Unit, onSave: (String?) -> Unit)
                 onValueChange = { note = it },
                 label = { Text("Catatan") },
                 modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
             )
         },
         confirmButton = { TextButton(onClick = { onSave(note) }) { Text("Simpan") } },
@@ -691,21 +1170,41 @@ private fun SettingsSheet(store: AppStore, onClose: () -> Unit) {
     var url by remember { mutableStateOf(store.apiUrl) }
 
     ModalBottomSheet(onDismissRequest = onClose, sheetState = sheetState) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp)) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp)) {
             Text("Pengaturan", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(14.dp))
+            Text("Tema tampilan", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = !store.darkTheme,
+                    onClick = { if (store.darkTheme) store.toggleTheme() },
+                    label = { Text("Terang", fontSize = 12.sp) },
+                    shape = CircleShape,
+                )
+                FilterChip(
+                    selected = store.darkTheme,
+                    onClick = { if (!store.darkTheme) store.toggleTheme() },
+                    label = { Text("Gelap", fontSize = 12.sp) },
+                    shape = CircleShape,
+                )
+            }
             Spacer(Modifier.height(12.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("Tema", fontWeight = FontWeight.Medium)
-                    Text(
-                        if (store.darkTheme) "Gelap" else "Terang",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Button(onClick = { store.toggleTheme() }, shape = CircleShape) {
-                    Text("Ganti tema", fontSize = 12.sp)
-                }
+            Text("Tema kartu celengan", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = store.cardLayout == CardLayout.PHOTO,
+                    onClick = { store.applyCardLayout(CardLayout.PHOTO) },
+                    label = { Text("Foto besar", fontSize = 12.sp) },
+                    shape = CircleShape,
+                )
+                FilterChip(
+                    selected = store.cardLayout == CardLayout.COMPACT,
+                    onClick = { store.applyCardLayout(CardLayout.COMPACT) },
+                    label = { Text("Compact", fontSize = 12.sp) },
+                    shape = CircleShape,
+                )
             }
             Spacer(Modifier.height(14.dp))
             OutlinedTextField(
@@ -714,13 +1213,18 @@ private fun SettingsSheet(store: AppStore, onClose: () -> Unit) {
                 label = { Text("URL server sync") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
             )
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(4.dp))
             TextButton(onClick = { store.updateApiUrl(url); onClose() }) { Text("Simpan URL") }
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
             Text("Akun aktif", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text(store.email ?: "-", fontWeight = FontWeight.Medium)
-            Text("Antrean lokal: ${store.pending}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                "Antrean lokal: ${store.pending} · seq ${store.core.lastSyncedSeq()}",
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = { scope.launch { store.syncNow() } }, shape = CircleShape) {

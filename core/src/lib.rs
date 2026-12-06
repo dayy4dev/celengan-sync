@@ -13,6 +13,8 @@ use shared::{PlanFrequency, SyncPullResponse, TxType};
 use uuid::Uuid;
 
 const DEFAULT_API_URL: &str = "http://38.102.126.42:10164";
+// Neon Auth rejects requests without an Origin header (MISSING_ORIGIN); the Capacitor build used the same origin.
+const APP_ORIGIN: &str = "http://localhost";
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 #[uniffi(flat_error)]
@@ -113,6 +115,7 @@ pub struct Tx {
     pub kind: TxKind,
     pub amount: i64,
     pub note: Option<String>,
+    pub attachment_key: Option<String>,
     pub occurred_at: String,
     pub created_at: String,
     pub updated_at: String,
@@ -125,6 +128,12 @@ pub struct Tx {
 pub struct Account {
     pub email: String,
     pub token_hint: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ImageRef {
+    pub key: String,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -351,8 +360,8 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, piggy_bank_id, tx_type, amount, note, occurred_at, created_at, updated_at,
-                        deleted_at, server_seq, pending_sync
+                "SELECT id, piggy_bank_id, tx_type, amount, note, attachment_key, occurred_at,
+                        created_at, updated_at, deleted_at, server_seq, pending_sync
                  FROM transactions
                  WHERE deleted_at IS NULL
                  ORDER BY occurred_at DESC",
@@ -367,12 +376,13 @@ impl Store {
                     kind: TxKind::from_str(&row.get::<_, String>(2)?),
                     amount: row.get(3)?,
                     note: row.get(4)?,
-                    occurred_at: row.get(5)?,
-                    created_at: row.get(6)?,
-                    updated_at: row.get(7)?,
-                    deleted_at: row.get(8)?,
-                    server_seq: row.get(9)?,
-                    pending_sync: row.get::<_, i64>(10)? != 0,
+                    attachment_key: row.get(5)?,
+                    occurred_at: row.get(6)?,
+                    created_at: row.get(7)?,
+                    updated_at: row.get(8)?,
+                    deleted_at: row.get(9)?,
+                    server_seq: row.get(10)?,
+                    pending_sync: row.get::<_, i64>(11)? != 0,
                 })
             })
             .map_err(db_err)?;
@@ -562,13 +572,21 @@ pub struct CelenganCore {
     http: reqwest::Client,
     api_url: Mutex<String>,
     auth_url: String,
+    functions_url: String,
+    images_dir: String,
     session: Mutex<Option<Session>>,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
 impl CelenganCore {
     #[uniffi::constructor]
-    pub fn new(db_path: String, api_url: String, auth_url: String) -> Result<Arc<Self>> {
+    pub fn new(
+        db_path: String,
+        api_url: String,
+        auth_url: String,
+        functions_url: String,
+        images_dir: String,
+    ) -> Result<Arc<Self>> {
         let store = Store::open(&db_path)?;
         let api_url = if api_url.trim().is_empty() {
             DEFAULT_API_URL.to_string()
@@ -589,11 +607,15 @@ impl CelenganCore {
             _ => None,
         };
 
+        let _ = std::fs::create_dir_all(&images_dir);
+
         Ok(Arc::new(Self {
             store: Mutex::new(store),
             http,
             api_url: Mutex::new(stored_api),
             auth_url,
+            functions_url: functions_url.trim_end_matches('/').to_string(),
+            images_dir,
             session: Mutex::new(session),
         }))
     }
@@ -745,6 +767,7 @@ impl CelenganCore {
         kind: TxKind,
         amount: i64,
         note: Option<String>,
+        attachment_key: Option<String>,
     ) -> Result<Tx> {
         if amount <= 0 {
             return Err(CoreError::InvalidInput {
@@ -764,7 +787,7 @@ impl CelenganCore {
             tx_type: kind.as_str().to_string(),
             amount,
             note: note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()),
-            attachment_key: None,
+            attachment_key: attachment_key.filter(|k| !k.trim().is_empty()),
             occurred_at: now.clone(),
             created_at: now.clone(),
             updated_at: now,
@@ -803,6 +826,143 @@ impl CelenganCore {
         Ok(())
     }
 
+    pub fn set_bank_cover(&self, id: String, cover_key: Option<String>) -> Result<Bank> {
+        let store = self.store.lock().unwrap();
+        let mut row = store.find_bank(&id).ok_or_else(|| CoreError::InvalidInput {
+            message: "Celengan tidak ditemukan".to_string(),
+        })?;
+        row.cover_image_key = cover_key.filter(|k| !k.trim().is_empty());
+        row.updated_at = now_iso();
+        store.upsert_bank_row(&row, true)?;
+        store.enqueue(&format!("pb:{}", row.id), "piggy_bank", bank_payload(&row))?;
+        drop(store);
+        self.find_bank(&id)
+    }
+
+    // Local copy so covers and receipts keep rendering without network (the signed URL expires in an hour).
+    pub fn save_local_image(&self, key: String, bytes: Vec<u8>) -> Result<String> {
+        let path = self.image_path(&key);
+        std::fs::write(&path, bytes).map_err(|err| CoreError::Database {
+            message: format!("gagal menyimpan gambar: {err}"),
+        })?;
+        Ok(path)
+    }
+
+    pub fn local_image_path(&self, key: String) -> Option<String> {
+        let path = self.image_path(&key);
+        if std::path::Path::new(&path).exists() {
+            Some(path)
+        } else {
+            None
+        }
+    }
+
+    pub async fn upload_image(
+        &self,
+        folder: String,
+        filename: String,
+        bytes: Vec<u8>,
+        content_type: String,
+    ) -> Result<ImageRef> {
+        let token = self.token()?;
+        let folder = if folder.eq_ignore_ascii_case("covers") {
+            "covers"
+        } else {
+            "receipts"
+        };
+        let safe_name = filename
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' })
+            .take(64)
+            .collect::<String>();
+        let mime = if content_type.trim().is_empty() {
+            "application/octet-stream".to_string()
+        } else {
+            content_type
+        };
+        let part = reqwest::multipart::Part::bytes(bytes.clone())
+            .file_name(if safe_name.is_empty() { "photo.jpg".to_string() } else { safe_name })
+            .mime_str(&mime)
+            .map_err(|err| CoreError::InvalidInput {
+                message: err.to_string(),
+            })?;
+        let form = reqwest::multipart::Form::new()
+            .part("file", part)
+            .text("folder", folder.to_string());
+
+        let response = self
+            .http
+            .post(format!("{}/api/v1/storage/receipts", self.functions_url))
+            .bearer_auth(&token)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|err| CoreError::Network {
+                message: err.to_string(),
+            })?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(CoreError::Server {
+                message: format!(
+                    "unggah gambar gagal ({status}) {}",
+                    body.chars().take(160).collect::<String>()
+                ),
+            });
+        }
+
+        let parsed: Value = response.json().await.map_err(|err| CoreError::Network {
+            message: err.to_string(),
+        })?;
+        let key = parsed
+            .get("key")
+            .and_then(|v| v.as_str())
+            .ok_or(CoreError::Server {
+                message: "respons unggah tidak memuat key".to_string(),
+            })?
+            .to_string();
+        let url = parsed
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+
+        let _ = self.save_local_image(key.clone(), bytes);
+        Ok(ImageRef { key, url })
+    }
+
+    pub async fn presign_image(&self, key: String) -> Result<String> {
+        let token = self.token()?;
+        let response = self
+            .http
+            .get(format!("{}/api/v1/storage/presign", self.functions_url))
+            .query(&[("key", key)])
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|err| CoreError::Network {
+                message: err.to_string(),
+            })?;
+
+        if !response.status().is_success() {
+            return Err(CoreError::Server {
+                message: format!("presign gagal ({})", response.status()),
+            });
+        }
+
+        let parsed: Value = response.json().await.map_err(|err| CoreError::Network {
+            message: err.to_string(),
+        })?;
+        parsed
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or(CoreError::Server {
+                message: "respons presign tidak memuat url".to_string(),
+            })
+    }
+
     pub async fn sign_in(&self, email: String, password: String) -> Result<Account> {
         let email = email.trim().to_lowercase();
         if email.is_empty() || !email.contains('@') {
@@ -826,6 +986,7 @@ impl CelenganCore {
         let response = self
             .http
             .post(&sign_in_url)
+            .header("Origin", APP_ORIGIN)
             .json(&json!({ "email": email, "password": password }))
             .send()
             .await
@@ -879,6 +1040,7 @@ impl CelenganCore {
         let response = self
             .http
             .post(format!("{auth_base}/sign-up/email"))
+            .header("Origin", APP_ORIGIN)
             .json(&json!({ "email": email.trim().to_lowercase(), "password": password, "name": display }))
             .send()
             .await
@@ -1084,10 +1246,24 @@ impl CelenganCore {
 }
 
 impl CelenganCore {
+    fn token(&self) -> Result<String> {
+        self.session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.token.clone())
+            .ok_or(CoreError::NotSignedIn)
+    }
+
+    fn image_path(&self, key: &str) -> String {
+        format!("{}/{}", self.images_dir, key.replace('/', "_"))
+    }
+
     async fn fetch_auth_jwt(&self, auth_base: &str) -> Option<String> {
         let response = self
             .http
             .get(format!("{auth_base}/token"))
+            .header("Origin", APP_ORIGIN)
             .send()
             .await
             .ok()?;
@@ -1193,6 +1369,8 @@ mod tests {
             path.to_string_lossy().to_string(),
             "http://127.0.0.1:9".to_string(),
             String::new(),
+            String::new(),
+            dir.join("images").to_string_lossy().to_string(),
         )
         .expect("core")
     }
@@ -1216,9 +1394,15 @@ mod tests {
             .create_bank("Motor".into(), 5_000_000, 100_000, "IDR".into(), 0, PlanKind::None)
             .expect("create");
 
-        core.add_transaction(bank.id.clone(), TxKind::Deposit, 250_000, Some("gajian".into()))
-            .expect("deposit");
-        core.add_transaction(bank.id.clone(), TxKind::Withdrawal, 50_000, None)
+        core.add_transaction(
+            bank.id.clone(),
+            TxKind::Deposit,
+            250_000,
+            Some("gajian".into()),
+            None,
+        )
+        .expect("deposit");
+        core.add_transaction(bank.id.clone(), TxKind::Withdrawal, 50_000, None, None)
             .expect("withdraw");
 
         let refreshed = core.banks().expect("banks").into_iter().next().expect("one bank");
@@ -1259,6 +1443,8 @@ mod tests {
         let bank = core
             .create_bank("Bensin".into(), 1000, 0, "IDR".into(), 0, PlanKind::None)
             .expect("create");
-        assert!(core.add_transaction(bank.id, TxKind::Deposit, 0, None).is_err());
+        assert!(core
+            .add_transaction(bank.id, TxKind::Deposit, 0, None, None)
+            .is_err());
     }
 }
