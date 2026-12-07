@@ -1154,7 +1154,8 @@ impl CelenganCore {
             let accepted_txs: Vec<String> =
                 parsed.accepted_transaction_ids.iter().map(|id| id.to_string()).collect();
             pushed = (accepted_banks.len() + accepted_txs.len()) as u32;
-            latest_seq = parsed.latest_seq;
+            // Keep the pull cursor at the last applied sequence: jumping to the server's current
+            // seq here would skip rows written by other devices between our last pull and this push.
             rejected = parsed
                 .rejected
                 .iter()
