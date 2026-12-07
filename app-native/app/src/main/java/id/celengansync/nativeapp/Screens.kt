@@ -131,8 +131,9 @@ fun AppRoot(store: AppStore) {
             onDismiss = { showCreate = false },
             onSave = { name, target, initial, currency, planAmount, plan, cover, _ ->
                 scope.launch {
-                    store.createBank(name, target, initial, currency, planAmount, plan, cover)
-                    showCreate = false
+                    if (store.createBank(name, target, initial, currency, planAmount, plan, cover)) {
+                        showCreate = false
+                    }
                 }
             },
         )
@@ -145,7 +146,7 @@ fun AppRoot(store: AppStore) {
             onDismiss = { editing = null },
             onSave = { name, target, initial, currency, planAmount, plan, cover, clearCover ->
                 scope.launch {
-                    store.updateBank(
+                    val saved = store.updateBank(
                         id = bank.id,
                         name = name,
                         target = target,
@@ -157,7 +158,7 @@ fun AppRoot(store: AppStore) {
                         keepCover = bank.coverImageKey,
                         clearCover = clearCover,
                     )
-                    editing = null
+                    if (saved) editing = null
                 }
             },
         )

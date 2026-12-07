@@ -56,6 +56,14 @@ class AppStore(private val context: Context) {
     var phase by mutableStateOf(SyncPhase.IDLE)
         private set
     var banner by mutableStateOf<String?>(null)
+    // Only a banner this class produced may be cleared again; an action error must survive the
+    // background sync that follows it, otherwise a failed upload looks like a silent success.
+    private var bannerOwner = "sync"
+
+    private fun setBanner(text: String?, owner: String) {
+        banner = text
+        if (text != null) bannerOwner = owner
+    }
     var darkTheme by mutableStateOf(prefs.getBoolean("dark_theme", false))
         private set
     var cardLayout by mutableStateOf(
@@ -151,7 +159,7 @@ class AppStore(private val context: Context) {
             banner = null
             requestSync()
         }.onFailure { err ->
-            banner = err.message ?: "Gagal masuk"
+            setBanner(err.message ?: "Gagal masuk", "action")
         }
     }
 
@@ -166,7 +174,7 @@ class AppStore(private val context: Context) {
             banner = null
             requestSync()
         }.onFailure { err ->
-            banner = err.message ?: "Gagal mendaftar"
+            setBanner(err.message ?: "Gagal mendaftar", "action")
         }
     }
 
@@ -186,22 +194,22 @@ class AppStore(private val context: Context) {
         val result = withContext(Dispatchers.IO) { runCatching { core.sync() } }
         result.onSuccess { report ->
             phase = SyncPhase.IDLE
-            banner = when {
+            if (bannerOwner == "sync") banner = null
+            when {
                 report.conflicts.isNotEmpty() ->
-                    "${report.conflicts.size} perubahan ditimpa versi lebih baru dari perangkat lain"
-                report.rejected.isNotEmpty() -> "server menolak: ${report.rejected.first()}"
-                else -> null
+                    setBanner("${report.conflicts.size} perubahan ditimpa versi lebih baru dari perangkat lain", "sync")
+                report.rejected.isNotEmpty() -> setBanner("server menolak: ${report.rejected.first()}", "sync")
             }
         }.onFailure { err ->
             phase = SyncPhase.ERROR
-            banner = err.message ?: "Gagal sinkron"
+            setBanner(err.message ?: "Gagal sinkron", "sync")
         }
         reloadLocal()
     }
 
     private suspend fun applyMutation(block: () -> Unit) {
         val failure = withContext(Dispatchers.IO) { runCatching { block() }.exceptionOrNull() }
-        banner = failure?.message
+        setBanner(failure?.message, "action")
         reloadLocal()
         requestSync()
     }
@@ -214,18 +222,18 @@ class AppStore(private val context: Context) {
         planAmount: Long,
         planFrequency: PlanKind,
         coverUri: Uri?,
-    ) {
-        var coverKey: String? = null
-        if (coverUri != null) coverKey = uploadImage(coverUri, "covers")
+    ): Boolean {
+        val coverKey = if (coverUri != null) uploadImage(coverUri, "covers") ?: return false else null
         val failure = withContext(Dispatchers.IO) {
             runCatching {
                 val bank = core.createBank(name, target, initial, currency, planAmount, planFrequency)
                 if (coverKey != null) core.setBankCover(bank.id, coverKey)
             }.exceptionOrNull()
         }
-        banner = failure?.message
+        setBanner(failure?.message, "action")
         reloadLocal()
         requestSync()
+        return failure == null
     }
 
     suspend fun updateBank(
@@ -239,8 +247,8 @@ class AppStore(private val context: Context) {
         coverUri: Uri?,
         keepCover: String?,
         clearCover: Boolean,
-    ) {
-        val newKey = if (coverUri != null) uploadImage(coverUri, "covers") else null
+    ): Boolean {
+        val newKey = if (coverUri != null) uploadImage(coverUri, "covers") ?: return false else null
         val failure = withContext(Dispatchers.IO) {
             runCatching {
                 core.updateBank(id, name, target, initial, currency, planAmount, planFrequency)
@@ -252,9 +260,10 @@ class AppStore(private val context: Context) {
                 if (finalKey != keepCover) core.setBankCover(id, finalKey)
             }.exceptionOrNull()
         }
-        banner = failure?.message
+        setBanner(failure?.message, "action")
         reloadLocal()
         requestSync()
+        return failure == null
     }
 
     suspend fun deleteBank(id: String) = applyMutation { core.deleteBank(id) }
@@ -272,11 +281,14 @@ class AppStore(private val context: Context) {
                 core.addTransaction(bankId, kind, amount, note?.takeIf { it.isNotBlank() }, attachment)
             }.exceptionOrNull()
         }
-        banner = failure?.message ?: if (receiptUri != null && attachment == null) {
-            "Gambar bukti gagal diunggah, transaksi tetap disimpan tanpa bukti"
-        } else {
-            null
-        }
+        setBanner(
+            failure?.message ?: if (receiptUri != null && attachment == null) {
+                "Gambar bukti gagal diunggah, transaksi tetap disimpan tanpa bukti"
+            } else {
+                null
+            },
+            "action",
+        )
         reloadLocal()
         requestSync()
     }
@@ -290,15 +302,18 @@ class AppStore(private val context: Context) {
     fun transactionsFor(bankId: String): List<Tx> = transactions.filter { it.piggyBankId == bankId }
 
     private suspend fun uploadImage(uri: Uri, folder: String): String? {
-        val bytes = Images.readBytes(context, uri) ?: run {
-            banner = "Gambar tidak bisa dibaca atau lebih dari 5 MB"
+        val prepared = Images.prepare(context, uri) ?: run {
+            setBanner("Gambar tidak bisa dibaca", "action")
+            android.util.Log.w("CelenganSync", "image prepare failed for $uri")
             return null
         }
-        val name = Images.displayName(context, uri)
-        val mime = Images.mimeType(context, uri)
         return withContext(Dispatchers.IO) {
-            runCatching { core.uploadImage(folder, name, bytes, mime).key }
-                .onFailure { banner = it.message ?: "Unggah gambar gagal" }
+            android.util.Log.i("CelenganSync", "upload ${prepared.bytes.size} bytes (${prepared.mime})")
+            runCatching { core.uploadImage(folder, prepared.name, prepared.bytes, prepared.mime).key }
+                .onFailure {
+                    setBanner(it.message ?: "Unggah gambar gagal", "action")
+                    android.util.Log.w("CelenganSync", "upload failed: ${it.message}", it)
+                }
                 .getOrNull()
         }
     }

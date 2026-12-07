@@ -156,6 +156,12 @@ fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+const UPLOAD_ATTEMPTS: u32 = 3;
+
+fn upload_backoff(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_millis(300 * u64::from(attempt) * u64::from(attempt))
+}
+
 fn parse_iso(value: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(value)
         .ok()
@@ -867,7 +873,7 @@ impl CelenganCore {
         bytes: Vec<u8>,
         content_type: String,
     ) -> Result<ImageRef> {
-        let token = self.token()?;
+        let mut token = self.token()?;
         let folder = if folder.eq_ignore_ascii_case("covers") {
             "covers"
         } else {
@@ -883,37 +889,64 @@ impl CelenganCore {
         } else {
             content_type
         };
-        let part = reqwest::multipart::Part::bytes(bytes.clone())
-            .file_name(if safe_name.is_empty() { "photo.jpg".to_string() } else { safe_name })
-            .mime_str(&mime)
-            .map_err(|err| CoreError::InvalidInput {
-                message: err.to_string(),
-            })?;
-        let form = reqwest::multipart::Form::new()
-            .part("file", part)
-            .text("folder", folder.to_string());
 
-        let response = self
-            .http
-            .post(format!("{}/api/v1/storage/receipts", self.functions_url))
-            .bearer_auth(token)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|err| CoreError::Network {
-                message: err.to_string(),
-            })?;
+        // Uploads are the one write a user cannot replay from an outbox, so retry transient
+        // failures and renew an expired session before giving up.
+        let mut attempt = 0u32;
+        let response = loop {
+            attempt += 1;
+            let part = reqwest::multipart::Part::bytes(bytes.clone())
+                .file_name(if safe_name.is_empty() {
+                    "photo.jpg".to_string()
+                } else {
+                    safe_name.clone()
+                })
+                .mime_str(&mime)
+                .map_err(|err| CoreError::InvalidInput {
+                    message: err.to_string(),
+                })?;
+            let form = reqwest::multipart::Form::new()
+                .part("file", part)
+                .text("folder", folder.to_string());
 
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Err(CoreError::Server {
-                message: format!(
-                    "unggah gambar gagal ({status}) {}",
-                    body.chars().take(160).collect::<String>()
-                ),
-            });
-        }
+            let sent = self
+                .http
+                .post(format!("{}/api/v1/storage/receipts", self.functions_url))
+                .bearer_auth(&token)
+                .multipart(form)
+                .send()
+                .await;
+
+            match sent {
+                Ok(response) if response.status().is_success() => break response,
+                Ok(response)
+                    if response.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 1 =>
+                {
+                    token = self.refresh_session_token().await?;
+                }
+                Ok(response) if response.status().is_server_error() && attempt < UPLOAD_ATTEMPTS => {
+                    tokio::time::sleep(upload_backoff(attempt)).await;
+                }
+                Ok(response) => {
+                    let status = response.status();
+                    let body = response.text().await.unwrap_or_default();
+                    return Err(CoreError::Server {
+                        message: format!(
+                            "unggah gambar gagal ({status}) {}",
+                            body.chars().take(160).collect::<String>()
+                        ),
+                    });
+                }
+                Err(_err) if attempt < UPLOAD_ATTEMPTS => {
+                    tokio::time::sleep(upload_backoff(attempt)).await;
+                }
+                Err(err) => {
+                    return Err(CoreError::Network {
+                        message: err.to_string(),
+                    });
+                }
+            }
+        };
 
         let parsed: Value = response.json().await.map_err(|err| CoreError::Network {
             message: err.to_string(),
