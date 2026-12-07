@@ -1,4 +1,8 @@
-use std::{convert::Infallible, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    convert::Infallible,
+    time::Duration,
+};
 
 use axum::{
     extract::{Query, State},
@@ -107,14 +111,86 @@ impl TryFrom<TransactionRow> for TransactionDto {
 
 #[derive(FromRow)]
 struct ExistingBankState {
+    id: Uuid,
     user_id: Uuid,
     updated_at: DateTime<Utc>,
 }
 
 #[derive(FromRow)]
 struct ExistingTxState {
+    id: Uuid,
     user_id: Uuid,
     deleted_at: Option<DateTime<Utc>>,
+    updated_at: DateTime<Utc>,
+}
+
+#[derive(Default)]
+struct BatchOutcome {
+    changed: Vec<Uuid>,
+    noop: Vec<Uuid>,
+    stale: Vec<Uuid>,
+    rejected: Vec<SyncRejection>,
+}
+
+impl BatchOutcome {
+    /// Ids the client may drop from its outbox: applied, replayed, and LWW losses alike.
+    fn accepted(&self) -> Vec<Uuid> {
+        let mut ids = Vec::with_capacity(self.changed.len() + self.noop.len() + self.stale.len());
+        ids.extend(&self.changed);
+        ids.extend(&self.noop);
+        ids.extend(&self.stale);
+        ids
+    }
+}
+
+#[derive(Default)]
+struct BankWrites {
+    inserts: Vec<BankWrite>,
+    updates: Vec<BankWrite>,
+}
+
+struct BankWrite {
+    id: Uuid,
+    name: String,
+    target_amount: i64,
+    initial_balance: i64,
+    currency: String,
+    plan_amount: i64,
+    plan_frequency: String,
+    cover_image_key: Option<String>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    deleted_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Default)]
+struct TxWrites {
+    inserts: Vec<TxWrite>,
+    tombstones: Vec<TxTombstone>,
+    notes: Vec<TxNote>,
+}
+
+struct TxWrite {
+    id: Uuid,
+    piggy_bank_id: Uuid,
+    tx_type: i16,
+    amount: i64,
+    note: Option<String>,
+    attachment_key: Option<String>,
+    occurred_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    deleted_at: Option<DateTime<Utc>>,
+}
+
+struct TxTombstone {
+    id: Uuid,
+    deleted_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+struct TxNote {
+    id: Uuid,
+    note: Option<String>,
     updated_at: DateTime<Utc>,
 }
 
@@ -138,66 +214,29 @@ pub async fn push(
     let mut db_tx = state.pool.begin().await?;
     ensure_user_exists(&mut db_tx, &user).await?;
 
-    let mut accepted_piggy_bank_ids = Vec::with_capacity(req.piggy_banks.len());
-    let mut accepted_transaction_ids = Vec::with_capacity(req.transactions.len());
-    let mut rejected = Vec::new();
-    let mut conflicts = Vec::new();
-    let mut any_changed = false;
+    // Banks first: a transaction may point at a bank created in this same batch.
+    let bank_outcome = apply_piggy_bank_batch(&mut db_tx, user.id, &req.piggy_banks).await?;
+    let tx_outcome = apply_transaction_batch(&mut db_tx, user.id, &req.transactions).await?;
 
-    // Process piggy banks before transactions so newly created banks satisfy FK constraints in the same batch.
-    for bank in &req.piggy_banks {
-        match apply_piggy_bank_mutation(&mut db_tx, user.id, bank).await? {
-            MutationOutcome::Changed => {
-                any_changed = true;
-                accepted_piggy_bank_ids.push(bank.id);
-            }
-            MutationOutcome::IdempotentNoop => {
-                accepted_piggy_bank_ids.push(bank.id);
-            }
-            MutationOutcome::StaleDiscarded => {
-                accepted_piggy_bank_ids.push(bank.id);
-                conflicts.push(SyncRejection {
-                    entity: SyncEntityKind::PiggyBank,
-                    id: bank.id,
-                    reason: STALE_REASON.to_string(),
-                });
-            }
-            MutationOutcome::Rejected(reason) => {
-                rejected.push(SyncRejection {
-                    entity: SyncEntityKind::PiggyBank,
-                    id: bank.id,
-                    reason,
-                });
-            }
-        }
-    }
-
-    for tx_item in &req.transactions {
-        match apply_transaction_mutation(&mut db_tx, user.id, tx_item).await? {
-            MutationOutcome::Changed => {
-                any_changed = true;
-                accepted_transaction_ids.push(tx_item.id);
-            }
-            MutationOutcome::IdempotentNoop => {
-                accepted_transaction_ids.push(tx_item.id);
-            }
-            MutationOutcome::StaleDiscarded => {
-                accepted_transaction_ids.push(tx_item.id);
-                conflicts.push(SyncRejection {
-                    entity: SyncEntityKind::Transaction,
-                    id: tx_item.id,
-                    reason: STALE_REASON.to_string(),
-                });
-            }
-            MutationOutcome::Rejected(reason) => {
-                rejected.push(SyncRejection {
-                    entity: SyncEntityKind::Transaction,
-                    id: tx_item.id,
-                    reason,
-                });
-            }
-        }
-    }
+    let any_changed = !bank_outcome.changed.is_empty() || !tx_outcome.changed.is_empty();
+    let accepted_piggy_bank_ids = bank_outcome.accepted();
+    let accepted_transaction_ids = tx_outcome.accepted();
+    let mut rejected = bank_outcome.rejected;
+    rejected.extend(tx_outcome.rejected);
+    let mut conflicts: Vec<SyncRejection> = bank_outcome
+        .stale
+        .into_iter()
+        .map(|id| SyncRejection {
+            entity: SyncEntityKind::PiggyBank,
+            id,
+            reason: STALE_REASON.to_string(),
+        })
+        .collect();
+    conflicts.extend(tx_outcome.stale.into_iter().map(|id| SyncRejection {
+        entity: SyncEntityKind::Transaction,
+        id,
+        reason: STALE_REASON.to_string(),
+    }));
 
     let latest_seq = fetch_current_seq(&mut *db_tx).await?;
     db_tx.commit().await?;
@@ -332,14 +371,6 @@ pub async fn events(
     ))
 }
 
-enum MutationOutcome {
-    Changed,
-    IdempotentNoop,
-    /// Same entity, but the stored copy is strictly newer: the mutation is dropped.
-    StaleDiscarded,
-    Rejected(String),
-}
-
 async fn ensure_user_exists(
     db_tx: &mut Transaction<'_, Postgres>,
     user: &AuthUser,
@@ -356,223 +387,386 @@ async fn ensure_user_exists(
     Ok(())
 }
 
-async fn apply_piggy_bank_mutation(
+async fn apply_piggy_bank_batch(
     db_tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
-    m: &PiggyBankMutation,
-) -> Result<MutationOutcome, AppError> {
-    if let Err(reason) = validate_piggy_bank_mutation(m) {
-        return Ok(MutationOutcome::Rejected(reason));
+    mutations: &[PiggyBankMutation],
+) -> Result<BatchOutcome, AppError> {
+    let mut outcome = BatchOutcome::default();
+    if mutations.is_empty() {
+        return Ok(outcome);
     }
 
-    let trimmed_name = m.name.trim();
-    let normalized_currency = m.currency.trim().to_ascii_uppercase();
-    let clean_cover_key = m
-        .cover_image_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    // Clamp client clock skew so a misconfigured device clock cannot lock future edits.
-    let effective_updated_at = m.client_updated_at.min(Utc::now() + ChronoDuration::minutes(5));
-
-    let existing: Option<ExistingBankState> =
-        sqlx::query_as("SELECT user_id, updated_at FROM piggy_banks WHERE id = $1")
-            .bind(m.id)
-            .fetch_optional(&mut **db_tx)
+    let ids: Vec<Uuid> = mutations.iter().map(|m| m.id).collect();
+    let existing: Vec<ExistingBankState> =
+        sqlx::query_as("SELECT id, user_id, updated_at FROM piggy_banks WHERE id = ANY($1)")
+            .bind(&ids)
+            .fetch_all(&mut **db_tx)
             .await?;
+    let existing: HashMap<Uuid, ExistingBankState> =
+        existing.into_iter().map(|row| (row.id, row)).collect();
 
-    match existing {
-        Some(row) if row.user_id != user_id => Ok(MutationOutcome::Rejected(
-            "Piggy bank belongs to another account".to_string(),
-        )),
-        Some(row) => {
-            if effective_updated_at > row.updated_at {
-                sqlx::query(
-                    "UPDATE piggy_banks
-                     SET name = $1,
-                         target_amount = $2,
-                         initial_balance = $3,
-                         currency = $4,
-                         plan_amount = $5,
-                         plan_frequency = $6,
-                         cover_image_key = $7,
-                         updated_at = $8,
-                         deleted_at = $9,
-                         server_seq = nextval('sync_seq')
-                     WHERE id = $10 AND user_id = $11",
-                )
-                .bind(trimmed_name)
-                .bind(m.target_amount)
-                .bind(m.initial_balance)
-                .bind(&normalized_currency)
-                .bind(m.plan_amount)
-                .bind(m.plan_frequency.as_str())
-                .bind(clean_cover_key)
-                .bind(effective_updated_at)
-                .bind(m.deleted_at)
-                .bind(m.id)
-                .bind(user_id)
-                .execute(&mut **db_tx)
-                .await?;
-                Ok(MutationOutcome::Changed)
-            } else if effective_updated_at == row.updated_at {
-                Ok(MutationOutcome::IdempotentNoop)
-            } else {
-                Ok(MutationOutcome::StaleDiscarded)
-            }
+    // Clamp client clock skew so a misconfigured device clock cannot lock future edits.
+    let now_limit = Utc::now() + ChronoDuration::minutes(5);
+    let mut writes = BankWrites::default();
+    let mut pending_inserts: Vec<BankWrite> = Vec::new();
+    let mut seen: HashSet<Uuid> = HashSet::with_capacity(mutations.len());
+
+    for m in mutations {
+        if !seen.insert(m.id) {
+            continue;
         }
-        None => {
-            if m.deleted_at.is_none() {
-                let active_count: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM piggy_banks WHERE user_id = $1 AND deleted_at IS NULL",
-                )
-                .bind(user_id)
-                .fetch_one(&mut **db_tx)
-                .await?;
+        if let Err(reason) = validate_piggy_bank_mutation(m) {
+            outcome.rejected.push(SyncRejection {
+                entity: SyncEntityKind::PiggyBank,
+                id: m.id,
+                reason,
+            });
+            continue;
+        }
 
-                if active_count >= MAX_ACTIVE_PIGGY_BANKS {
-                    return Ok(MutationOutcome::Rejected(format!(
-                        "Active piggy bank limit ({MAX_ACTIVE_PIGGY_BANKS}) reached"
-                    )));
+        let effective_updated_at = m.client_updated_at.min(now_limit);
+        match existing.get(&m.id) {
+            Some(row) if row.user_id != user_id => outcome.rejected.push(SyncRejection {
+                entity: SyncEntityKind::PiggyBank,
+                id: m.id,
+                reason: "Piggy bank belongs to another account".to_string(),
+            }),
+            Some(row) => {
+                if effective_updated_at > row.updated_at {
+                    writes
+                        .updates
+                        .push(bank_write(m, effective_updated_at, effective_updated_at));
+                    outcome.changed.push(m.id);
+                } else if effective_updated_at == row.updated_at {
+                    outcome.noop.push(m.id);
+                } else {
+                    outcome.stale.push(m.id);
                 }
             }
-
-            let max_allowed_time = Utc::now() + ChronoDuration::minutes(5);
-            let effective_created_at = m
-                .client_created_at
-                .unwrap_or(effective_updated_at)
-                .min(max_allowed_time);
-
-            sqlx::query(
-                "INSERT INTO piggy_banks
-                    (id, user_id, name, target_amount, initial_balance, currency, plan_amount, plan_frequency, cover_image_key, created_at, updated_at, deleted_at, server_seq)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, nextval('sync_seq'))",
-            )
-            .bind(m.id)
-            .bind(user_id)
-            .bind(trimmed_name)
-            .bind(m.target_amount)
-            .bind(m.initial_balance)
-            .bind(&normalized_currency)
-            .bind(m.plan_amount)
-            .bind(m.plan_frequency.as_str())
-            .bind(clean_cover_key)
-            .bind(effective_created_at)
-            .bind(effective_updated_at)
-            .bind(m.deleted_at)
-            .execute(&mut **db_tx)
-            .await?;
-
-            Ok(MutationOutcome::Changed)
+            None => pending_inserts.push(bank_write(
+                m,
+                m.client_created_at.unwrap_or(effective_updated_at).min(now_limit),
+                effective_updated_at,
+            )),
         }
+    }
+
+    if !pending_inserts.is_empty() {
+        let mut active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM piggy_banks WHERE user_id = $1 AND deleted_at IS NULL",
+        )
+        .bind(user_id)
+        .fetch_one(&mut **db_tx)
+        .await?;
+
+        for write in pending_inserts {
+            // Only live rows consume the quota; tombstones are always accepted.
+            if write.deleted_at.is_none() {
+                if active >= MAX_ACTIVE_PIGGY_BANKS {
+                    outcome.rejected.push(SyncRejection {
+                        entity: SyncEntityKind::PiggyBank,
+                        id: write.id,
+                        reason: format!("Active piggy bank limit ({MAX_ACTIVE_PIGGY_BANKS}) reached"),
+                    });
+                    continue;
+                }
+                active += 1;
+            }
+            outcome.changed.push(write.id);
+            writes.inserts.push(write);
+        }
+    }
+
+    flush_bank_writes(db_tx, user_id, &writes).await?;
+    Ok(outcome)
+}
+
+fn bank_write(
+    m: &PiggyBankMutation,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+) -> BankWrite {
+    BankWrite {
+        id: m.id,
+        name: m.name.trim().to_string(),
+        target_amount: m.target_amount,
+        initial_balance: m.initial_balance,
+        currency: m.currency.trim().to_ascii_uppercase(),
+        plan_amount: m.plan_amount,
+        plan_frequency: m.plan_frequency.as_str().to_string(),
+        cover_image_key: m
+            .cover_image_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        created_at,
+        updated_at,
+        deleted_at: m.deleted_at,
     }
 }
 
-async fn apply_transaction_mutation(
+async fn flush_bank_writes(
     db_tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
-    m: &TransactionMutation,
-) -> Result<MutationOutcome, AppError> {
-    if let Err(reason) = validate_transaction_mutation(m) {
-        return Ok(MutationOutcome::Rejected(reason));
+    writes: &BankWrites,
+) -> Result<(), AppError> {
+    if !writes.inserts.is_empty() {
+        sqlx::query(
+            "INSERT INTO piggy_banks
+                (id, user_id, name, target_amount, initial_balance, currency, plan_amount,
+                 plan_frequency, cover_image_key, created_at, updated_at, deleted_at, server_seq)
+             SELECT u.id, $1, u.name, u.target_amount, u.initial_balance, u.currency, u.plan_amount,
+                    u.plan_frequency, u.cover_image_key, u.created_at, u.updated_at, u.deleted_at,
+                    nextval('sync_seq')
+             FROM unnest($2::uuid[], $3::text[], $4::bigint[], $5::bigint[], $6::text[],
+                        $7::bigint[], $8::text[], $9::text[], $10::timestamptz[],
+                        $11::timestamptz[], $12::timestamptz[])
+                  AS u(id, name, target_amount, initial_balance, currency, plan_amount,
+                       plan_frequency, cover_image_key, created_at, updated_at, deleted_at)",
+        )
+        .bind(user_id)
+        .bind(writes.inserts.iter().map(|w| w.id).collect::<Vec<_>>())
+        .bind(writes.inserts.iter().map(|w| w.name.clone()).collect::<Vec<_>>())
+        .bind(writes.inserts.iter().map(|w| w.target_amount).collect::<Vec<_>>())
+        .bind(writes.inserts.iter().map(|w| w.initial_balance).collect::<Vec<_>>())
+        .bind(writes.inserts.iter().map(|w| w.currency.clone()).collect::<Vec<_>>())
+        .bind(writes.inserts.iter().map(|w| w.plan_amount).collect::<Vec<_>>())
+        .bind(writes.inserts.iter().map(|w| w.plan_frequency.clone()).collect::<Vec<_>>())
+        .bind(writes.inserts.iter().map(|w| w.cover_image_key.clone()).collect::<Vec<_>>())
+        .bind(writes.inserts.iter().map(|w| w.created_at).collect::<Vec<_>>())
+        .bind(writes.inserts.iter().map(|w| w.updated_at).collect::<Vec<_>>())
+        .bind(writes.inserts.iter().map(|w| w.deleted_at).collect::<Vec<_>>())
+        .execute(&mut **db_tx)
+        .await?;
     }
 
-    let owns_bank: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM piggy_banks WHERE id = $1 AND user_id = $2)",
+    if !writes.updates.is_empty() {
+        sqlx::query(
+            "UPDATE piggy_banks AS b
+             SET name = u.name,
+                 target_amount = u.target_amount,
+                 initial_balance = u.initial_balance,
+                 currency = u.currency,
+                 plan_amount = u.plan_amount,
+                 plan_frequency = u.plan_frequency,
+                 cover_image_key = u.cover_image_key,
+                 updated_at = u.updated_at,
+                 deleted_at = u.deleted_at,
+                 server_seq = nextval('sync_seq')
+             FROM unnest($2::uuid[], $3::text[], $4::bigint[], $5::bigint[], $6::text[],
+                        $7::bigint[], $8::text[], $9::text[], $10::timestamptz[],
+                        $11::timestamptz[])
+                  AS u(id, name, target_amount, initial_balance, currency, plan_amount,
+                       plan_frequency, cover_image_key, updated_at, deleted_at)
+             WHERE b.id = u.id AND b.user_id = $1",
+        )
+        .bind(user_id)
+        .bind(writes.updates.iter().map(|w| w.id).collect::<Vec<_>>())
+        .bind(writes.updates.iter().map(|w| w.name.clone()).collect::<Vec<_>>())
+        .bind(writes.updates.iter().map(|w| w.target_amount).collect::<Vec<_>>())
+        .bind(writes.updates.iter().map(|w| w.initial_balance).collect::<Vec<_>>())
+        .bind(writes.updates.iter().map(|w| w.currency.clone()).collect::<Vec<_>>())
+        .bind(writes.updates.iter().map(|w| w.plan_amount).collect::<Vec<_>>())
+        .bind(writes.updates.iter().map(|w| w.plan_frequency.clone()).collect::<Vec<_>>())
+        .bind(writes.updates.iter().map(|w| w.cover_image_key.clone()).collect::<Vec<_>>())
+        .bind(writes.updates.iter().map(|w| w.updated_at).collect::<Vec<_>>())
+        .bind(writes.updates.iter().map(|w| w.deleted_at).collect::<Vec<_>>())
+        .execute(&mut **db_tx)
+        .await?;
+    }
+
+    Ok(())
+}
+
+async fn apply_transaction_batch(
+    db_tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    mutations: &[TransactionMutation],
+) -> Result<BatchOutcome, AppError> {
+    let mut outcome = BatchOutcome::default();
+    if mutations.is_empty() {
+        return Ok(outcome);
+    }
+
+    let bank_ids: Vec<Uuid> = mutations
+        .iter()
+        .map(|m| m.piggy_bank_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let owned: HashSet<Uuid> = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM piggy_banks WHERE id = ANY($1) AND user_id = $2",
     )
-    .bind(m.piggy_bank_id)
+    .bind(&bank_ids)
     .bind(user_id)
-    .fetch_one(&mut **db_tx)
+    .fetch_all(&mut **db_tx)
+    .await?
+    .into_iter()
+    .collect();
+
+    let ids: Vec<Uuid> = mutations.iter().map(|m| m.id).collect();
+    let existing: Vec<ExistingTxState> = sqlx::query_as(
+        "SELECT id, user_id, deleted_at, updated_at FROM transactions WHERE id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&mut **db_tx)
     .await?;
+    let existing: HashMap<Uuid, ExistingTxState> =
+        existing.into_iter().map(|row| (row.id, row)).collect();
 
-    if !owns_bank {
-        return Ok(MutationOutcome::Rejected(
-            "Target piggy bank does not exist for this account".to_string(),
-        ));
-    }
+    let now_limit = Utc::now() + ChronoDuration::minutes(5);
+    let mut writes = TxWrites::default();
+    let mut seen: HashSet<Uuid> = HashSet::with_capacity(mutations.len());
 
-    let clean_note = m
-        .note
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let effective_updated_at = m
-        .client_updated_at
-        .unwrap_or(m.occurred_at)
-        .min(Utc::now() + ChronoDuration::minutes(5));
+    for m in mutations {
+        if !seen.insert(m.id) {
+            continue;
+        }
+        if let Err(reason) = validate_transaction_mutation(m) {
+            outcome.rejected.push(SyncRejection {
+                entity: SyncEntityKind::Transaction,
+                id: m.id,
+                reason,
+            });
+            continue;
+        }
+        if !owned.contains(&m.piggy_bank_id) {
+            outcome.rejected.push(SyncRejection {
+                entity: SyncEntityKind::Transaction,
+                id: m.id,
+                reason: "Target piggy bank does not exist for this account".to_string(),
+            });
+            continue;
+        }
 
-    let existing: Option<ExistingTxState> =
-        sqlx::query_as("SELECT user_id, deleted_at, updated_at FROM transactions WHERE id = $1")
-            .bind(m.id)
-            .fetch_optional(&mut **db_tx)
-            .await?;
+        let effective_updated_at = m.client_updated_at.unwrap_or(m.occurred_at).min(now_limit);
+        let clean_note = m
+            .note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
-    match existing {
-        Some(row) if row.user_id != user_id => Ok(MutationOutcome::Rejected(
-            "Transaction belongs to another account".to_string(),
-        )),
-        Some(row) => {
-            // Amount and tx_type stay immutable; only note and soft-delete tombstone can update via LWW.
-            if m.deleted_at.is_some() && row.deleted_at.is_none() {
-                sqlx::query(
-                    "UPDATE transactions
-                     SET deleted_at = $1, updated_at = $2, server_seq = nextval('sync_seq')
-                     WHERE id = $3 AND user_id = $4",
-                )
-                .bind(m.deleted_at)
-                .bind(effective_updated_at)
-                .bind(m.id)
-                .bind(user_id)
-                .execute(&mut **db_tx)
-                .await?;
-                Ok(MutationOutcome::Changed)
-            } else if row.deleted_at.is_none() && effective_updated_at > row.updated_at {
-                sqlx::query(
-                    "UPDATE transactions
-                     SET note = $1, updated_at = $2, server_seq = nextval('sync_seq')
-                     WHERE id = $3 AND user_id = $4",
-                )
-                .bind(clean_note)
-                .bind(effective_updated_at)
-                .bind(m.id)
-                .bind(user_id)
-                .execute(&mut **db_tx)
-                .await?;
-                Ok(MutationOutcome::Changed)
-            } else if effective_updated_at == row.updated_at {
-                Ok(MutationOutcome::IdempotentNoop)
-            } else {
-                Ok(MutationOutcome::StaleDiscarded)
+        match existing.get(&m.id) {
+            Some(row) if row.user_id != user_id => outcome.rejected.push(SyncRejection {
+                entity: SyncEntityKind::Transaction,
+                id: m.id,
+                reason: "Transaction belongs to another account".to_string(),
+            }),
+            Some(row) => {
+                // Amount and tx_type stay immutable; only note and soft-delete tombstone move via LWW.
+                if let Some(deleted_at) = m.deleted_at.filter(|_| row.deleted_at.is_none()) {
+                    writes.tombstones.push(TxTombstone {
+                        id: m.id,
+                        deleted_at,
+                        updated_at: effective_updated_at,
+                    });
+                    outcome.changed.push(m.id);
+                } else if row.deleted_at.is_none() && effective_updated_at > row.updated_at {
+                    writes.notes.push(TxNote {
+                        id: m.id,
+                        note: clean_note,
+                        updated_at: effective_updated_at,
+                    });
+                    outcome.changed.push(m.id);
+                } else if effective_updated_at == row.updated_at {
+                    outcome.noop.push(m.id);
+                } else {
+                    outcome.stale.push(m.id);
+                }
+            }
+            None => {
+                writes.inserts.push(TxWrite {
+                    id: m.id,
+                    piggy_bank_id: m.piggy_bank_id,
+                    tx_type: m.tx_type.as_i16(),
+                    amount: m.amount,
+                    note: clean_note,
+                    attachment_key: m
+                        .attachment_key
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    occurred_at: m.occurred_at,
+                    updated_at: effective_updated_at,
+                    deleted_at: m.deleted_at,
+                });
+                outcome.changed.push(m.id);
             }
         }
-        None => {
-            let clean_attachment = m
-                .attachment_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-
-            sqlx::query(
-                "INSERT INTO transactions
-                    (id, user_id, piggy_bank_id, tx_type, amount, note, attachment_key, occurred_at, updated_at, deleted_at, server_seq)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, nextval('sync_seq'))",
-            )
-            .bind(m.id)
-            .bind(user_id)
-            .bind(m.piggy_bank_id)
-            .bind(m.tx_type.as_i16())
-            .bind(m.amount)
-            .bind(clean_note)
-            .bind(clean_attachment)
-            .bind(m.occurred_at)
-            .bind(effective_updated_at)
-            .bind(m.deleted_at)
-            .execute(&mut **db_tx)
-            .await?;
-
-            Ok(MutationOutcome::Changed)
-        }
     }
+
+    flush_tx_writes(db_tx, user_id, &writes).await?;
+    Ok(outcome)
+}
+
+async fn flush_tx_writes(
+    db_tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    writes: &TxWrites,
+) -> Result<(), AppError> {
+    if !writes.inserts.is_empty() {
+        sqlx::query(
+            "INSERT INTO transactions
+                (id, user_id, piggy_bank_id, tx_type, amount, note, attachment_key, occurred_at,
+                 updated_at, deleted_at, server_seq)
+             SELECT u.id, $1, u.piggy_bank_id, u.tx_type, u.amount, u.note, u.attachment_key,
+                    u.occurred_at, u.updated_at, u.deleted_at, nextval('sync_seq')
+             FROM unnest($2::uuid[], $3::uuid[], $4::smallint[], $5::bigint[], $6::text[],
+                        $7::text[], $8::timestamptz[], $9::timestamptz[], $10::timestamptz[])
+                  AS u(id, piggy_bank_id, tx_type, amount, note, attachment_key, occurred_at,
+                       updated_at, deleted_at)",
+        )
+        .bind(user_id)
+        .bind(writes.inserts.iter().map(|w| w.id).collect::<Vec<_>>())
+        .bind(writes.inserts.iter().map(|w| w.piggy_bank_id).collect::<Vec<_>>())
+        .bind(writes.inserts.iter().map(|w| w.tx_type).collect::<Vec<_>>())
+        .bind(writes.inserts.iter().map(|w| w.amount).collect::<Vec<_>>())
+        .bind(writes.inserts.iter().map(|w| w.note.clone()).collect::<Vec<_>>())
+        .bind(writes.inserts.iter().map(|w| w.attachment_key.clone()).collect::<Vec<_>>())
+        .bind(writes.inserts.iter().map(|w| w.occurred_at).collect::<Vec<_>>())
+        .bind(writes.inserts.iter().map(|w| w.updated_at).collect::<Vec<_>>())
+        .bind(writes.inserts.iter().map(|w| w.deleted_at).collect::<Vec<_>>())
+        .execute(&mut **db_tx)
+        .await?;
+    }
+
+    if !writes.tombstones.is_empty() {
+        sqlx::query(
+            "UPDATE transactions AS t
+             SET deleted_at = u.deleted_at, updated_at = u.updated_at, server_seq = nextval('sync_seq')
+             FROM unnest($2::uuid[], $3::timestamptz[], $4::timestamptz[])
+                  AS u(id, deleted_at, updated_at)
+             WHERE t.id = u.id AND t.user_id = $1",
+        )
+        .bind(user_id)
+        .bind(writes.tombstones.iter().map(|w| w.id).collect::<Vec<_>>())
+        .bind(writes.tombstones.iter().map(|w| w.deleted_at).collect::<Vec<_>>())
+        .bind(writes.tombstones.iter().map(|w| w.updated_at).collect::<Vec<_>>())
+        .execute(&mut **db_tx)
+        .await?;
+    }
+
+    if !writes.notes.is_empty() {
+        sqlx::query(
+            "UPDATE transactions AS t
+             SET note = u.note, updated_at = u.updated_at, server_seq = nextval('sync_seq')
+             FROM unnest($2::uuid[], $3::text[], $4::timestamptz[])
+                  AS u(id, note, updated_at)
+             WHERE t.id = u.id AND t.user_id = $1",
+        )
+        .bind(user_id)
+        .bind(writes.notes.iter().map(|w| w.id).collect::<Vec<_>>())
+        .bind(writes.notes.iter().map(|w| w.note.clone()).collect::<Vec<_>>())
+        .bind(writes.notes.iter().map(|w| w.updated_at).collect::<Vec<_>>())
+        .execute(&mut **db_tx)
+        .await?;
+    }
+
+    Ok(())
 }
 
 async fn fetch_current_seq<'e, E>(executor: E) -> Result<i64, AppError>
