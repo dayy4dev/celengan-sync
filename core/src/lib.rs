@@ -673,6 +673,40 @@ impl CelenganCore {
         self.store.lock().unwrap().last_seq()
     }
 
+    /// Cheap probe so the UI can tell whether another device pushed something, without pulling rows.
+    pub async fn remote_latest_seq(&self) -> Result<i64> {
+        let token = self.token()?;
+        let response = self
+            .http
+            .get(format!("{}/api/v1/sync/pull", self.api_url()))
+            .query(&[
+                ("since_seq", self.last_synced_seq().to_string()),
+                ("limit", "1".to_string()),
+            ])
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|err| CoreError::Network {
+                message: err.to_string(),
+            })?;
+
+        if !response.status().is_success() {
+            return Err(CoreError::Server {
+                message: format!("cek perubahan gagal ({})", response.status()),
+            });
+        }
+
+        #[derive(serde::Deserialize)]
+        struct SeqProbe {
+            #[serde(default)]
+            latest_seq: i64,
+        }
+        let parsed: SeqProbe = response.json().await.map_err(|err| CoreError::Network {
+            message: err.to_string(),
+        })?;
+        Ok(parsed.latest_seq)
+    }
+
     pub fn create_bank(
         &self,
         name: String,

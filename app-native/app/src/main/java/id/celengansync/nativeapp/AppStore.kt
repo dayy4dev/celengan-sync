@@ -60,6 +60,8 @@ class AppStore(private val context: Context) {
     // background sync that follows it, otherwise a failed upload looks like a silent success.
     private var bannerOwner = "sync"
 
+    private var foreground = true
+
     private fun setBanner(text: String?, owner: String) {
         banner = text
         if (text != null) bannerOwner = owner
@@ -186,6 +188,17 @@ class AppStore(private val context: Context) {
         pending = 0
         phase = SyncPhase.IDLE
         imageUrls = emptyMap()
+    }
+
+    /** Called by the UI while it is visible; pulls only when another device moved the sequence. */
+    suspend fun pollRemoteChanges() {
+        if (email == null || !foreground || phase == SyncPhase.WORKING) return
+        val remote = withContext(Dispatchers.IO) { runCatching { core.remoteLatestSeq() }.getOrNull() } ?: return
+        if (remote > core.lastSyncedSeq()) syncNow()
+    }
+
+    fun setForeground(visible: Boolean) {
+        foreground = visible
     }
 
     suspend fun syncNow() {

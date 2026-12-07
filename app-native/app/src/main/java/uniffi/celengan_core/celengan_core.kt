@@ -771,6 +771,8 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -809,6 +811,8 @@ fun uniffi_celengan_core_checksum_method_celengancore_local_image_path(
 fun uniffi_celengan_core_checksum_method_celengancore_pending_count(
 ): Short
 fun uniffi_celengan_core_checksum_method_celengancore_presign_image(
+): Short
+fun uniffi_celengan_core_checksum_method_celengancore_remote_latest_seq(
 ): Short
 fun uniffi_celengan_core_checksum_method_celengancore_save_local_image(
 ): Short
@@ -914,6 +918,8 @@ fun uniffi_celengan_core_fn_method_celengancore_local_image_path(`ptr`: Pointer,
 fun uniffi_celengan_core_fn_method_celengancore_pending_count(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): Int
 fun uniffi_celengan_core_fn_method_celengancore_presign_image(`ptr`: Pointer,`key`: RustBuffer.ByValue,
+): Long
+fun uniffi_celengan_core_fn_method_celengancore_remote_latest_seq(`ptr`: Pointer,
 ): Long
 fun uniffi_celengan_core_fn_method_celengancore_save_local_image(`ptr`: Pointer,`key`: RustBuffer.ByValue,`bytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
@@ -1099,6 +1105,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_celengan_core_checksum_method_celengancore_presign_image() != 35684.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_celengan_core_checksum_method_celengancore_remote_latest_seq() != 36906.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_celengan_core_checksum_method_celengancore_save_local_image() != 34613.toShort()) {
@@ -1596,6 +1605,11 @@ public interface CelenganCoreInterface {
     
     suspend fun `presignImage`(`key`: kotlin.String): kotlin.String
     
+    /**
+     * Cheap probe so the UI can tell whether another device pushed something, without pulling rows.
+     */
+    suspend fun `remoteLatestSeq`(): kotlin.Long
+    
     fun `saveLocalImage`(`key`: kotlin.String, `bytes`: kotlin.ByteArray): kotlin.String
     
     fun `setApiUrl`(`url`: kotlin.String)
@@ -1876,6 +1890,30 @@ open class CelenganCore: Disposable, AutoCloseable, CelenganCoreInterface
         { future -> UniffiLib.INSTANCE.ffi_celengan_core_rust_future_free_rust_buffer(future) },
         // lift function
         { FfiConverterString.lift(it) },
+        // Error FFI converter
+        CoreException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Cheap probe so the UI can tell whether another device pushed something, without pulling rows.
+     */
+    @Throws(CoreException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `remoteLatestSeq`() : kotlin.Long {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_celengan_core_fn_method_celengancore_remote_latest_seq(
+                thisPtr,
+                
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_celengan_core_rust_future_poll_i64(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_celengan_core_rust_future_complete_i64(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_celengan_core_rust_future_free_i64(future) },
+        // lift function
+        { FfiConverterLong.lift(it) },
         // Error FFI converter
         CoreException.ErrorHandler,
     )
