@@ -6,7 +6,7 @@ import { createRemoteJWKSet, jwtVerify } from "jose";
 import { createRealtime, pgParam, rawSql } from "@neon/realtime/server";
 import { Files } from "files-sdk";
 import { neon as neonStorage } from "files-sdk/neon";
-import { createHash } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 
 type EnvVariables = {
   userId: string;
@@ -290,6 +290,64 @@ app.delete("/api/v1/storage/receipts", requireAuth, async (c) => {
   }
   await getReceiptFiles().delete(key);
   return c.json({ deleted: true, key });
+});
+
+function secretMatches(provided: string | undefined, expected: string): boolean {
+  if (!provided || !expected) return false;
+  const a = createHash("sha256").update(provided).digest();
+  const b = createHash("sha256").update(expected).digest();
+  return timingSafeEqual(a, b);
+}
+
+// Uploads whose local write never reached the server (rejected, discarded, or authored on a
+// device that was wiped) leave objects nothing references. A scheduled caller can sweep them.
+app.post("/api/v1/storage/prune", async (c) => {
+  if (!secretMatches(c.req.header("x-prune-auth"), process.env.STORAGE_PRUNE_SECRET ?? "")) {
+    return c.json({ error: "Forbidden" }, 403);
+  }
+
+  const dryRun = c.req.query("dry_run") === "1";
+  const minAgeHours = Number(c.req.query("min_age_hours") ?? "24");
+  if (!Number.isFinite(minAgeHours) || minAgeHours < 0) {
+    return c.json({ error: "min_age_hours must be a non-negative number" }, 400);
+  }
+  const minAgeMs = minAgeHours * 3600_000;
+
+  const referenced = new Set<string>();
+  const rows = await pool.query<{ key: string | null }>(
+    `SELECT cover_image_key AS key FROM piggy_banks WHERE cover_image_key IS NOT NULL
+     UNION
+     SELECT attachment_key AS key FROM transactions WHERE attachment_key IS NOT NULL`,
+  );
+  for (const row of rows.rows) {
+    if (row.key) referenced.add(row.key);
+  }
+
+  const files = getReceiptFiles();
+  const orphans: string[] = [];
+  for (const prefix of ["receipts/", "covers/"]) {
+    for await (const file of files.listAll({ prefix })) {
+      if (referenced.has(file.key)) continue;
+      // A fresh key may belong to a client that has not pushed yet.
+      if (file.lastModified && Date.now() - file.lastModified < minAgeMs) continue;
+      orphans.push(file.key);
+    }
+  }
+
+  if (!dryRun) {
+    for (const key of orphans) {
+      await files.delete(key);
+    }
+  }
+
+  return c.json({
+    dry_run: dryRun,
+    min_age_hours: minAgeHours,
+    referenced: referenced.size,
+    orphans: orphans.length,
+    deleted: dryRun ? 0 : orphans.length,
+    keys: orphans.slice(0, 100),
+  });
 });
 
 app.get("/api/v1/ai/models", requireAuth, async (c) => {

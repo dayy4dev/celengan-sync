@@ -29,3 +29,15 @@ Offline-first digital piggy bank application with a Rust (`axum` + `sqlx`) sync 
    npm run check
    npm run build
    ```
+
+## Operations
+
+Orphaned uploads (a local write that never reached the server, or a device that was wiped) stay in the `uploads` bucket without a row pointing at them. `POST /api/v1/storage/prune` on the Neon Function sweeps them:
+
+```bash
+# dry run first: reports counts, deletes nothing
+curl -X POST -H "x-prune-auth: $STORAGE_PRUNE_SECRET" \
+  "https://<functions-host>/api/v1/storage/prune?dry_run=1&min_age_hours=24"
+```
+
+Without `x-prune-auth` matching the function's `STORAGE_PRUNE_SECRET` it answers `403`, so leaving the secret unset disables the endpoint. `min_age_hours` (default 24) keeps fresh keys that a client has not pushed yet.

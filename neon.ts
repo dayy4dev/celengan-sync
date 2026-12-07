@@ -27,6 +27,11 @@ export default defineConfig({
           value: process.env.JWT_SECRET,
           required: true,
         },
+        // Guards the orphaned-upload sweep; unset means the endpoint always answers 403.
+        STORAGE_PRUNE_SECRET: {
+          value: process.env.STORAGE_PRUNE_SECRET,
+          required: false,
+        },
       },
     },
   },
