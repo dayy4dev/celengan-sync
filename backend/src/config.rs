@@ -10,6 +10,8 @@ pub struct AppConfig {
     pub port: u16,
     pub cors_origin: String,
     pub allow_dev_auth: bool,
+    /// Required header value for dev-login, so a public deployment cannot mint tokens.
+    pub dev_auth_secret: Option<String>,
     // When non-empty, dev-login is limited to these emails so a public deployment cannot mint tokens for real accounts.
     pub dev_auth_emails: Vec<String>,
 }
@@ -39,6 +41,10 @@ impl AppConfig {
             .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
             .unwrap_or(false);
 
+        let dev_auth_secret = env::var("DEV_AUTH_SECRET")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+
         if let Some(secret) = &jwt_secret {
             if secret.len() < 16 {
                 return Err("JWT_SECRET must be at least 16 characters".to_string());
@@ -52,6 +58,9 @@ impl AppConfig {
 
         if allow_dev_auth && jwt_secret.is_none() {
             return Err("JWT_SECRET is required when ALLOW_DEV_AUTH is enabled".to_string());
+        }
+        if allow_dev_auth && dev_auth_secret.is_none() {
+            return Err("DEV_AUTH_SECRET is required when ALLOW_DEV_AUTH is enabled".to_string());
         }
 
         let port = env::var("PORT")
@@ -78,6 +87,7 @@ impl AppConfig {
             port,
             cors_origin,
             allow_dev_auth,
+            dev_auth_secret,
             dev_auth_emails,
         })
     }

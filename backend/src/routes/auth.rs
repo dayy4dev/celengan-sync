@@ -1,4 +1,8 @@
-use axum::{extract::State, Json};
+use axum::{
+    extract::State,
+    http::HeaderMap,
+    Json,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -28,11 +32,24 @@ pub struct MeResponse {
 
 pub async fn dev_login(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<DevLoginRequest>,
 ) -> Result<Json<AuthResponse>, AppError> {
     if !state.config.allow_dev_auth {
         return Err(AppError::Forbidden(
             "Dev authentication is disabled".to_string(),
+        ));
+    }
+
+    // A public port must not mint tokens for anyone who knows an allowlisted email.
+    let expected = state.config.dev_auth_secret.as_deref().unwrap_or_default();
+    let provided = headers
+        .get("x-dev-auth")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if expected.is_empty() || !constant_time_eq(expected.as_bytes(), provided.as_bytes()) {
+        return Err(AppError::Forbidden(
+            "Dev authentication requires a valid x-dev-auth header".to_string(),
         ));
     }
 
@@ -85,4 +102,15 @@ pub async fn me(user: AuthUser) -> Json<MeResponse> {
         user_id: user.id,
         email: user.email,
     })
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
