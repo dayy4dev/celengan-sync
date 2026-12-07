@@ -769,6 +769,8 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -795,6 +797,8 @@ fun uniffi_celengan_core_checksum_method_celengancore_create_bank(
 fun uniffi_celengan_core_checksum_method_celengancore_current_user(
 ): Short
 fun uniffi_celengan_core_checksum_method_celengancore_delete_bank(
+): Short
+fun uniffi_celengan_core_checksum_method_celengancore_delete_image(
 ): Short
 fun uniffi_celengan_core_checksum_method_celengancore_delete_transaction(
 ): Short
@@ -899,6 +903,8 @@ fun uniffi_celengan_core_fn_method_celengancore_current_user(`ptr`: Pointer,unif
 ): RustBuffer.ByValue
 fun uniffi_celengan_core_fn_method_celengancore_delete_bank(`ptr`: Pointer,`id`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
+fun uniffi_celengan_core_fn_method_celengancore_delete_image(`ptr`: Pointer,`key`: RustBuffer.ByValue,
+): Long
 fun uniffi_celengan_core_fn_method_celengancore_delete_transaction(`ptr`: Pointer,`id`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
 fun uniffi_celengan_core_fn_method_celengancore_last_synced_seq(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -1075,6 +1081,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_celengan_core_checksum_method_celengancore_delete_bank() != 2328.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_celengan_core_checksum_method_celengancore_delete_image() != 7796.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_celengan_core_checksum_method_celengancore_delete_transaction() != 30129.toShort()) {
@@ -1572,6 +1581,11 @@ public interface CelenganCoreInterface {
     
     fun `deleteBank`(`id`: kotlin.String)
     
+    /**
+     * Best-effort removal of a stored object; a missing object is not an error the caller must handle.
+     */
+    suspend fun `deleteImage`(`key`: kotlin.String)
+    
     fun `deleteTransaction`(`id`: kotlin.String)
     
     fun `lastSyncedSeq`(): kotlin.Long
@@ -1772,6 +1786,31 @@ open class CelenganCore: Disposable, AutoCloseable, CelenganCoreInterface
     }
     
     
+
+    
+    /**
+     * Best-effort removal of a stored object; a missing object is not an error the caller must handle.
+     */
+    @Throws(CoreException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `deleteImage`(`key`: kotlin.String) {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_celengan_core_fn_method_celengancore_delete_image(
+                thisPtr,
+                FfiConverterString.lower(`key`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_celengan_core_rust_future_poll_void(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_celengan_core_rust_future_complete_void(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_celengan_core_rust_future_free_void(future) },
+        // lift function
+        { Unit },
+        
+        // Error FFI converter
+        CoreException.ErrorHandler,
+    )
+    }
 
     
     @Throws(CoreException::class)override fun `deleteTransaction`(`id`: kotlin.String)

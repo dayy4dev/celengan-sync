@@ -968,6 +968,34 @@ impl CelenganCore {
         Ok(ImageRef { key, url })
     }
 
+    /// Best-effort removal of a stored object; a missing object is not an error the caller must handle.
+    pub async fn delete_image(&self, key: String) -> Result<()> {
+        let key = key.trim().to_string();
+        if key.is_empty() {
+            return Ok(());
+        }
+        let token = self.token()?;
+        let response = self
+            .http
+            .delete(format!("{}/api/v1/storage/receipts", self.functions_url))
+            .query(&[("key", key.as_str())])
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|err| CoreError::Network {
+                message: err.to_string(),
+            })?;
+
+        if response.status().is_success()
+            || response.status() == reqwest::StatusCode::NOT_FOUND
+        {
+            return Ok(());
+        }
+        Err(CoreError::Server {
+            message: format!("hapus gambar gagal ({})", response.status()),
+        })
+    }
+
     pub async fn presign_image(&self, key: String) -> Result<String> {
         let token = self.token()?;
         let response = self

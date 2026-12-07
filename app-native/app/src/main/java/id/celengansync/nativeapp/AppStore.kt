@@ -266,7 +266,12 @@ class AppStore(private val context: Context) {
         return failure == null
     }
 
-    suspend fun deleteBank(id: String) = applyMutation { core.deleteBank(id) }
+    suspend fun deleteBank(id: String) {
+        val coverKey = banks.firstOrNull { it.id == id }?.coverImageKey
+        val txKeys = transactions.filter { it.piggyBankId == id }.mapNotNull { it.attachmentKey }
+        applyMutation { core.deleteBank(id) }
+        (listOfNotNull(coverKey) + txKeys).forEach { dropImage(it) }
+    }
 
     suspend fun addTransaction(
         bankId: String,
@@ -293,7 +298,19 @@ class AppStore(private val context: Context) {
         requestSync()
     }
 
-    suspend fun deleteTransaction(id: String) = applyMutation { core.deleteTransaction(id) }
+    suspend fun deleteTransaction(id: String) {
+        val key = transactions.firstOrNull { it.id == id }?.attachmentKey
+        applyMutation { core.deleteTransaction(id) }
+        key?.let { dropImage(it) }
+    }
+
+    /** Storage objects outlive their row unless the client removes them; failure only costs disk. */
+    private suspend fun dropImage(key: String) {
+        withContext(Dispatchers.IO) {
+            runCatching { core.deleteImage(key) }
+                .onFailure { android.util.Log.w("CelenganSync", "image delete failed for $key: ${it.message}") }
+        }
+    }
 
     suspend fun updateNote(id: String, note: String?) = applyMutation {
         core.updateTxNote(id, note?.takeIf { it.isNotBlank() })

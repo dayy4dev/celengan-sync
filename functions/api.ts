@@ -119,9 +119,31 @@ async function requireAuth(
     c.set("userId", payload.sub);
     c.set("userUuid", toUserUuid(payload.sub));
     await next();
+    return;
   } catch {
-    return c.json({ error: "Unauthorized" }, 401);
+    // Not a Neon session; a backend-issued token from dev-login is checked below.
   }
+
+  const devSecret = process.env.JWT_SECRET;
+  if (devSecret) {
+    try {
+      const { payload } = await jwtVerify(
+        token,
+        new TextEncoder().encode(devSecret),
+        { algorithms: ["HS256"] },
+      );
+      if (payload.sub) {
+        c.set("userId", payload.sub);
+        c.set("userUuid", toUserUuid(payload.sub));
+        await next();
+        return;
+      }
+    } catch {
+      // fall through to 401
+    }
+  }
+
+  return c.json({ error: "Unauthorized" }, 401);
 }
 
 const app = new Hono<{ Variables: EnvVariables }>();
