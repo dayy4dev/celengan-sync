@@ -256,12 +256,29 @@ impl Store {
     }
 
     fn upsert_bank_row(&self, row: &BankRow, pending: bool) -> Result<()> {
+        // A pulled row must not clobber a local edit queued after the push snapshot: keep the
+        // pending row when its own timestamp is strictly newer.
         self.conn
             .execute(
-                "INSERT OR REPLACE INTO piggy_banks
+                "INSERT INTO piggy_banks
                  (id, name, target_amount, initial_balance, currency, plan_amount, plan_frequency,
                   cover_image_key, created_at, updated_at, deleted_at, server_seq, pending_sync)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(id) DO UPDATE SET
+                   name = excluded.name,
+                   target_amount = excluded.target_amount,
+                   initial_balance = excluded.initial_balance,
+                   currency = excluded.currency,
+                   plan_amount = excluded.plan_amount,
+                   plan_frequency = excluded.plan_frequency,
+                   cover_image_key = excluded.cover_image_key,
+                   created_at = excluded.created_at,
+                   updated_at = excluded.updated_at,
+                   deleted_at = excluded.deleted_at,
+                   server_seq = excluded.server_seq,
+                   pending_sync = excluded.pending_sync
+                 WHERE NOT (piggy_banks.pending_sync = 1
+                            AND piggy_banks.updated_at > excluded.updated_at)",
                 params![
                     row.id,
                     row.name,
@@ -285,10 +302,24 @@ impl Store {
     fn upsert_tx_row(&self, row: &TxRow, pending: bool) -> Result<()> {
         self.conn
             .execute(
-                "INSERT OR REPLACE INTO transactions
+                "INSERT INTO transactions
                  (id, piggy_bank_id, tx_type, amount, note, attachment_key, occurred_at, created_at,
                   updated_at, deleted_at, server_seq, pending_sync)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(id) DO UPDATE SET
+                   piggy_bank_id = excluded.piggy_bank_id,
+                   tx_type = excluded.tx_type,
+                   amount = excluded.amount,
+                   note = excluded.note,
+                   attachment_key = excluded.attachment_key,
+                   occurred_at = excluded.occurred_at,
+                   created_at = excluded.created_at,
+                   updated_at = excluded.updated_at,
+                   deleted_at = excluded.deleted_at,
+                   server_seq = excluded.server_seq,
+                   pending_sync = excluded.pending_sync
+                 WHERE NOT (transactions.pending_sync = 1
+                            AND transactions.updated_at > excluded.updated_at)",
                 params![
                     row.id,
                     row.piggy_bank_id,
@@ -1584,5 +1615,53 @@ mod tests {
         assert!(core
             .add_transaction(bank.id, TxKind::Deposit, 0, None, None)
             .is_err());
+    }
+
+    #[test]
+    fn pulled_row_does_not_clobber_a_newer_pending_local_edit() {
+        let core = temp_core();
+        let bank = core
+            .create_bank("Dana".into(), 1_000_000, 0, "IDR".into(), 0, PlanKind::None)
+            .expect("create");
+        let local = core.banks().expect("banks").into_iter().next().expect("one");
+
+        // A pull that carries an older copy of the same row must leave the pending edit alone.
+        let stale = BankRow {
+            name: "server lama".into(),
+            updated_at: "2000-01-01T00:00:00.000Z".into(),
+            server_seq: 7,
+            ..BankRow {
+                id: local.id.clone(),
+                name: local.name.clone(),
+                target_amount: local.target_amount,
+                initial_balance: local.initial_balance,
+                currency: local.currency.clone(),
+                plan_amount: local.plan_amount,
+                plan_frequency: local.plan_frequency.as_str().to_string(),
+                cover_image_key: local.cover_image_key.clone(),
+                created_at: local.created_at.clone(),
+                updated_at: local.updated_at.clone(),
+                deleted_at: None,
+                server_seq: 0,
+            }
+        };
+        core.store.lock().unwrap().upsert_bank_row(&stale, false).expect("upsert");
+
+        let after = core.banks().expect("banks").into_iter().next().expect("one");
+        assert_eq!(after.name, local.name);
+        assert!(after.pending_sync, "pending edit must survive a stale pull");
+        assert_eq!(core.pending_count(), 1);
+
+        // A newer server copy still wins, and clears the pending flag.
+        let fresh = BankRow {
+            name: "server baru".into(),
+            updated_at: "2999-01-01T00:00:00.000Z".into(),
+            ..stale.clone()
+        };
+        core.store.lock().unwrap().upsert_bank_row(&fresh, false).expect("upsert");
+        let final_row = core.banks().expect("banks").into_iter().next().expect("one");
+        assert_eq!(final_row.name, "server baru");
+        assert!(!final_row.pending_sync);
+        let _ = bank;
     }
 }

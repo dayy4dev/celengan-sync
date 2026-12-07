@@ -62,6 +62,16 @@ class AppStore(private val context: Context) {
 
     private var foreground = true
 
+    private suspend fun exclusive(block: suspend () -> Boolean): Boolean {
+        if (busy) return false
+        busy = true
+        return try {
+            block()
+        } finally {
+            busy = false
+        }
+    }
+
     private fun setBanner(text: String?, owner: String) {
         banner = text
         if (text != null) bannerOwner = owner
@@ -235,8 +245,8 @@ class AppStore(private val context: Context) {
         planAmount: Long,
         planFrequency: PlanKind,
         coverUri: Uri?,
-    ): Boolean {
-        val coverKey = if (coverUri != null) uploadImage(coverUri, "covers") ?: return false else null
+    ): Boolean = exclusive {
+        val coverKey = if (coverUri != null) uploadImage(coverUri, "covers") ?: return@exclusive false else null
         val failure = withContext(Dispatchers.IO) {
             runCatching {
                 val bank = core.createBank(name, target, initial, currency, planAmount, planFrequency)
@@ -246,7 +256,7 @@ class AppStore(private val context: Context) {
         setBanner(failure?.message, "action")
         reloadLocal()
         requestSync()
-        return failure == null
+        failure == null
     }
 
     suspend fun updateBank(
@@ -260,8 +270,8 @@ class AppStore(private val context: Context) {
         coverUri: Uri?,
         keepCover: String?,
         clearCover: Boolean,
-    ): Boolean {
-        val newKey = if (coverUri != null) uploadImage(coverUri, "covers") ?: return false else null
+    ): Boolean = exclusive {
+        val newKey = if (coverUri != null) uploadImage(coverUri, "covers") ?: return@exclusive false else null
         val failure = withContext(Dispatchers.IO) {
             runCatching {
                 core.updateBank(id, name, target, initial, currency, planAmount, planFrequency)
@@ -276,14 +286,21 @@ class AppStore(private val context: Context) {
         setBanner(failure?.message, "action")
         reloadLocal()
         requestSync()
-        return failure == null
+        failure == null
     }
 
-    suspend fun deleteBank(id: String) {
+    suspend fun deleteBank(id: String): Boolean {
         val coverKey = banks.firstOrNull { it.id == id }?.coverImageKey
         val txKeys = transactions.filter { it.piggyBankId == id }.mapNotNull { it.attachmentKey }
-        applyMutation { core.deleteBank(id) }
+        if (busy) return false
+        busy = true
+        try {
+            applyMutation { core.deleteBank(id) }
+        } finally {
+            busy = false
+        }
         (listOfNotNull(coverKey) + txKeys).forEach { dropImage(it) }
+        return true
     }
 
     suspend fun addTransaction(
@@ -292,7 +309,17 @@ class AppStore(private val context: Context) {
         amount: Long,
         note: String?,
         receiptUri: Uri?,
-    ) {
+    ): Boolean = exclusive {
+        saveTransaction(bankId, kind, amount, note, receiptUri)
+    }
+
+    private suspend fun saveTransaction(
+        bankId: String,
+        kind: TxKind,
+        amount: Long,
+        note: String?,
+        receiptUri: Uri?,
+    ): Boolean {
         val attachment = if (receiptUri != null) uploadImage(receiptUri, "receipts") else null
         val failure = withContext(Dispatchers.IO) {
             runCatching {
@@ -309,11 +336,18 @@ class AppStore(private val context: Context) {
         )
         reloadLocal()
         requestSync()
+        return failure == null
     }
 
     suspend fun deleteTransaction(id: String) {
+        if (busy) return
         val key = transactions.firstOrNull { it.id == id }?.attachmentKey
-        applyMutation { core.deleteTransaction(id) }
+        busy = true
+        try {
+            applyMutation { core.deleteTransaction(id) }
+        } finally {
+            busy = false
+        }
         key?.let { dropImage(it) }
     }
 

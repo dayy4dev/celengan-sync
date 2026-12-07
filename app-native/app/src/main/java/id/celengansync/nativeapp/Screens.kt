@@ -127,6 +127,7 @@ fun AppRoot(store: AppStore) {
     if (showCreate) {
         BankEditorDialog(
             store = store,
+            busy = store.busy,
             initial = null,
             onDismiss = { showCreate = false },
             onSave = { name, target, initial, currency, planAmount, plan, cover, _ ->
@@ -142,6 +143,7 @@ fun AppRoot(store: AppStore) {
     editing?.let { bank ->
         BankEditorDialog(
             store = store,
+            busy = store.busy,
             initial = bank,
             onDismiss = { editing = null },
             onSave = { name, target, initial, currency, planAmount, plan, cover, clearCover ->
@@ -561,7 +563,7 @@ private fun DetailScreen(
 
     val style = Progress.style(bank.balance, bank.targetAmount)
     val goal = estimateGoal(bank.balance, bankRef(bank))
-    val rows = store.transactionsFor(bank.id)
+    val rows = remember(store.transactions, bank.id) { store.transactionsFor(bank.id) }
     val cover = store.imageModel(bank.coverImageKey)
 
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
@@ -697,10 +699,10 @@ private fun DetailScreen(
             kind = kind,
             currency = bank.currency,
             onDismiss = { txKind = null },
+            busy = store.busy,
             onSave = { amount, note, receipt ->
                 scope.launch {
-                    store.addTransaction(bank.id, kind, amount, note, receipt)
-                    txKind = null
+                    if (store.addTransaction(bank.id, kind, amount, note, receipt)) txKind = null
                 }
             },
         )
@@ -879,6 +881,7 @@ private fun BankEditorDialog(
     store: AppStore,
     initial: Bank?,
     onDismiss: () -> Unit,
+    busy: Boolean,
     onSave: (String, Long, Long, String, Long, PlanKind, Uri?, Boolean) -> Unit,
 ) {
     var name by remember { mutableStateOf(initial?.name ?: "") }
@@ -1021,10 +1024,10 @@ private fun BankEditorDialog(
                                 coverRemoved,
                             )
                         },
-                        enabled = name.isNotBlank(),
+                        enabled = !busy && name.isNotBlank(),
                         shape = CircleShape,
                         colors = ButtonDefaults.buttonColors(containerColor = InkLight, contentColor = Color.White),
-                    ) { Text("Simpan Celengan", fontSize = 13.sp) }
+                    ) { Text(if (busy) "Menyimpan…" else "Simpan Celengan", fontSize = 13.sp) }
                 }
             }
         }
@@ -1075,6 +1078,7 @@ private fun TxDialog(
     kind: TxKind,
     currency: String,
     onDismiss: () -> Unit,
+    busy: Boolean,
     onSave: (Long, String?, Uri?) -> Unit,
 ) {
     var amount by remember { mutableStateOf("") }
@@ -1136,8 +1140,8 @@ private fun TxDialog(
         confirmButton = {
             TextButton(
                 onClick = { onSave(Currencies.parse(amount), note, receipt) },
-                enabled = Currencies.parse(amount) > 0,
-            ) { Text("Simpan Transaksi") }
+                enabled = !busy && Currencies.parse(amount) > 0,
+            ) { Text(if (busy) "Menyimpan…" else "Simpan Transaksi") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Batal") } },
     )
