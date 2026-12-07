@@ -184,9 +184,14 @@ class AppStore(private val context: Context) {
         if (email == null) return
         phase = SyncPhase.WORKING
         val result = withContext(Dispatchers.IO) { runCatching { core.sync() } }
-        result.onSuccess {
-            banner = null
+        result.onSuccess { report ->
             phase = SyncPhase.IDLE
+            banner = when {
+                report.conflicts.isNotEmpty() ->
+                    "${report.conflicts.size} perubahan ditimpa versi lebih baru dari perangkat lain"
+                report.rejected.isNotEmpty() -> "server menolak: ${report.rejected.first()}"
+                else -> null
+            }
         }.onFailure { err ->
             phase = SyncPhase.ERROR
             banner = err.message ?: "Gagal sinkron"

@@ -145,6 +145,7 @@ pub struct SyncReport {
     pub pending: u32,
     pub latest_seq: i64,
     pub rejected: Vec<String>,
+    pub conflicts: Vec<String>,
 }
 
 struct Store {
@@ -1104,6 +1105,7 @@ impl CelenganCore {
 
         let mut pushed = 0u32;
         let mut rejected: Vec<String> = Vec::new();
+        let mut conflicts: Vec<String> = Vec::new();
         let mut latest_seq = self.last_synced_seq();
 
         if outbox_ids > 0 {
@@ -1138,6 +1140,8 @@ impl CelenganCore {
                 #[serde(default)]
                 rejected: Vec<Value>,
                 #[serde(default)]
+                conflicts: Vec<Value>,
+                #[serde(default)]
                 latest_seq: i64,
             }
 
@@ -1153,6 +1157,11 @@ impl CelenganCore {
             latest_seq = parsed.latest_seq;
             rejected = parsed
                 .rejected
+                .iter()
+                .filter_map(|r| r.get("reason").and_then(|v| v.as_str()).map(str::to_string))
+                .collect();
+            conflicts = parsed
+                .conflicts
                 .iter()
                 .filter_map(|r| r.get("reason").and_then(|v| v.as_str()).map(str::to_string))
                 .collect();
@@ -1244,6 +1253,7 @@ impl CelenganCore {
             pending: self.store.lock().unwrap().pending(),
             latest_seq: cursor,
             rejected,
+            conflicts,
         })
     }
 }

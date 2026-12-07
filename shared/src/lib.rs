@@ -174,6 +174,9 @@ pub struct SyncPushResponse {
     pub accepted_piggy_bank_ids: Vec<Uuid>,
     pub accepted_transaction_ids: Vec<Uuid>,
     pub rejected: Vec<SyncRejection>,
+    /// Accepted (so the client drops its outbox row) but overwritten by a newer server copy.
+    #[serde(default)]
+    pub conflicts: Vec<SyncRejection>,
     pub latest_seq: i64,
 }
 

@@ -2237,7 +2237,8 @@ data class SyncReport (
     var `pulled`: kotlin.UInt, 
     var `pending`: kotlin.UInt, 
     var `latestSeq`: kotlin.Long, 
-    var `rejected`: List<kotlin.String>
+    var `rejected`: List<kotlin.String>, 
+    var `conflicts`: List<kotlin.String>
 ) {
     
     companion object
@@ -2254,6 +2255,7 @@ public object FfiConverterTypeSyncReport: FfiConverterRustBuffer<SyncReport> {
             FfiConverterUInt.read(buf),
             FfiConverterLong.read(buf),
             FfiConverterSequenceString.read(buf),
+            FfiConverterSequenceString.read(buf),
         )
     }
 
@@ -2262,7 +2264,8 @@ public object FfiConverterTypeSyncReport: FfiConverterRustBuffer<SyncReport> {
             FfiConverterUInt.allocationSize(value.`pulled`) +
             FfiConverterUInt.allocationSize(value.`pending`) +
             FfiConverterLong.allocationSize(value.`latestSeq`) +
-            FfiConverterSequenceString.allocationSize(value.`rejected`)
+            FfiConverterSequenceString.allocationSize(value.`rejected`) +
+            FfiConverterSequenceString.allocationSize(value.`conflicts`)
     )
 
     override fun write(value: SyncReport, buf: ByteBuffer) {
@@ -2271,6 +2274,7 @@ public object FfiConverterTypeSyncReport: FfiConverterRustBuffer<SyncReport> {
             FfiConverterUInt.write(value.`pending`, buf)
             FfiConverterLong.write(value.`latestSeq`, buf)
             FfiConverterSequenceString.write(value.`rejected`, buf)
+            FfiConverterSequenceString.write(value.`conflicts`, buf)
     }
 }
 

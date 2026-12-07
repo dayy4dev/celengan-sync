@@ -19,6 +19,8 @@ use uuid::Uuid;
 
 use crate::{auth::AuthUser, error::AppError, state::AppState};
 
+const STALE_REASON: &str = "Versi di server lebih baru; perubahan ini diabaikan";
+
 #[derive(Deserialize)]
 pub struct PullQuery {
     pub since_seq: Option<i64>,
@@ -139,6 +141,7 @@ pub async fn push(
     let mut accepted_piggy_bank_ids = Vec::with_capacity(req.piggy_banks.len());
     let mut accepted_transaction_ids = Vec::with_capacity(req.transactions.len());
     let mut rejected = Vec::new();
+    let mut conflicts = Vec::new();
     let mut any_changed = false;
 
     // Process piggy banks before transactions so newly created banks satisfy FK constraints in the same batch.
@@ -150,6 +153,14 @@ pub async fn push(
             }
             MutationOutcome::IdempotentNoop => {
                 accepted_piggy_bank_ids.push(bank.id);
+            }
+            MutationOutcome::StaleDiscarded => {
+                accepted_piggy_bank_ids.push(bank.id);
+                conflicts.push(SyncRejection {
+                    entity: SyncEntityKind::PiggyBank,
+                    id: bank.id,
+                    reason: STALE_REASON.to_string(),
+                });
             }
             MutationOutcome::Rejected(reason) => {
                 rejected.push(SyncRejection {
@@ -169,6 +180,14 @@ pub async fn push(
             }
             MutationOutcome::IdempotentNoop => {
                 accepted_transaction_ids.push(tx_item.id);
+            }
+            MutationOutcome::StaleDiscarded => {
+                accepted_transaction_ids.push(tx_item.id);
+                conflicts.push(SyncRejection {
+                    entity: SyncEntityKind::Transaction,
+                    id: tx_item.id,
+                    reason: STALE_REASON.to_string(),
+                });
             }
             MutationOutcome::Rejected(reason) => {
                 rejected.push(SyncRejection {
@@ -191,6 +210,7 @@ pub async fn push(
         accepted_piggy_bank_ids,
         accepted_transaction_ids,
         rejected,
+        conflicts,
         latest_seq,
     }))
 }
@@ -315,6 +335,8 @@ pub async fn events(
 enum MutationOutcome {
     Changed,
     IdempotentNoop,
+    /// Same entity, but the stored copy is strictly newer: the mutation is dropped.
+    StaleDiscarded,
     Rejected(String),
 }
 
@@ -393,8 +415,10 @@ async fn apply_piggy_bank_mutation(
                 .execute(&mut **db_tx)
                 .await?;
                 Ok(MutationOutcome::Changed)
-            } else {
+            } else if effective_updated_at == row.updated_at {
                 Ok(MutationOutcome::IdempotentNoop)
+            } else {
+                Ok(MutationOutcome::StaleDiscarded)
             }
         }
         None => {
@@ -515,8 +539,10 @@ async fn apply_transaction_mutation(
                 .execute(&mut **db_tx)
                 .await?;
                 Ok(MutationOutcome::Changed)
-            } else {
+            } else if effective_updated_at == row.updated_at {
                 Ok(MutationOutcome::IdempotentNoop)
+            } else {
+                Ok(MutationOutcome::StaleDiscarded)
             }
         }
         None => {
