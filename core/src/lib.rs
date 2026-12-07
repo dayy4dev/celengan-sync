@@ -7,6 +7,7 @@ use std::{
 };
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use reqwest::cookie::{CookieStore, Jar};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use shared::{PlanFrequency, SyncPullResponse, TxType};
@@ -157,6 +158,8 @@ fn now_iso() -> String {
 }
 
 const UPLOAD_ATTEMPTS: u32 = 3;
+/// How many syncs a retryable server rejection may survive before the client gives up.
+const MAX_REJECT_ATTEMPTS: u32 = 5;
 
 fn upload_backoff(attempt: u32) -> std::time::Duration {
     std::time::Duration::from_millis(300 * u64::from(attempt) * u64::from(attempt))
@@ -220,6 +223,18 @@ impl Store {
             ",
         )
         .map_err(db_err)?;
+        // Older databases predate rejection accounting; add the column once.
+        let has_attempts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('outbox') WHERE name = 'attempts'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        if has_attempts == 0 {
+            conn.execute_batch("ALTER TABLE outbox ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+                .map_err(db_err)?;
+        }
         Ok(Self { conn })
     }
 
@@ -504,6 +519,57 @@ impl Store {
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)
     }
 
+    /// Applies the server's rejections. A permanent rejection will never be accepted, so the
+    /// outbox row goes at once; a retryable one is retried only until `MAX_REJECT_ATTEMPTS`
+    /// so a mutation the server keeps refusing cannot be pushed on every sync forever.
+    /// Returns the outbox keys that were given up after exhausting their attempts.
+    fn settle_rejections(&self, permanent: &[String], retryable: &[String]) -> Result<Vec<String>> {
+        for key in permanent {
+            self.drop_outbox_row(key)?;
+        }
+        let mut parked = Vec::new();
+        for key in retryable {
+            let affected = self
+                .conn
+                .execute("UPDATE outbox SET attempts = attempts + 1 WHERE id = ?1", [key])
+                .map_err(db_err)?;
+            if affected == 0 {
+                continue;
+            }
+            let attempts: i64 = self
+                .conn
+                .query_row("SELECT attempts FROM outbox WHERE id = ?1", [key], |row| {
+                    row.get(0)
+                })
+                .map_err(db_err)?;
+            if attempts >= i64::from(MAX_REJECT_ATTEMPTS) {
+                self.drop_outbox_row(key)?;
+                parked.push(key.clone());
+            }
+        }
+        Ok(parked)
+    }
+
+    fn drop_outbox_row(&self, key: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM outbox WHERE id = ?1", [key])
+            .map_err(db_err)?;
+        let (table, id) = if let Some(id) = key.strip_prefix("pb:") {
+            ("piggy_banks", id)
+        } else if let Some(id) = key.strip_prefix("tx:") {
+            ("transactions", id)
+        } else {
+            return Ok(());
+        };
+        self.conn
+            .execute(
+                &format!("UPDATE {table} SET pending_sync = 0 WHERE id = ?1"),
+                [id],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
     fn clear_outbox(&self, accepted_banks: &[String], accepted_txs: &[String]) -> Result<()> {
         for id in accepted_banks {
             self.conn
@@ -610,6 +676,7 @@ struct Session {
 pub struct CelenganCore {
     store: Mutex<Store>,
     http: reqwest::Client,
+    cookies: Arc<Jar>,
     api_url: Mutex<String>,
     auth_url: String,
     functions_url: String,
@@ -633,25 +700,38 @@ impl CelenganCore {
         } else {
             api_url
         };
-        let http = reqwest::Client::builder()
-            .cookie_store(true)
-            .timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|err| CoreError::Network {
-                message: err.to_string(),
-            })?;
-
         let stored_api = store.get_meta("api_url").unwrap_or(api_url);
         let session = match (store.get_meta("auth_jwt"), store.get_meta("user_email")) {
             (Some(token), Some(email)) => Some(Session { email, token }),
             _ => None,
         };
 
+        // The Neon session lives in a cookie, and a plain jar dies with the process; replay the
+        // saved one so an expired JWT can still be refreshed after the app is closed and reopened.
+        let cookies = Arc::new(Jar::default());
+        if let (Some(saved), Ok(url)) = (
+            store.get_meta("auth_cookie"),
+            reqwest::Url::parse(auth_url.trim_end_matches('/')),
+        ) {
+            for pair in saved.split("||").filter(|p| p.contains('=')) {
+                cookies.add_cookie_str(pair, &url);
+            }
+        }
+
+        let http = reqwest::Client::builder()
+            .cookie_provider(cookies.clone())
+            .timeout(Duration::from_secs(20))
+            .build()
+            .map_err(|err| CoreError::Network {
+                message: err.to_string(),
+            })?;
+
         let _ = std::fs::create_dir_all(&images_dir);
 
         Ok(Arc::new(Self {
             store: Mutex::new(store),
             http,
+            cookies,
             api_url: Mutex::new(stored_api),
             auth_url,
             functions_url: functions_url.trim_end_matches('/').to_string(),
@@ -1141,6 +1221,8 @@ impl CelenganCore {
         store.set_meta("user_email", &email)?;
         drop(store);
 
+        self.remember_cookies();
+
         *self.session.lock().unwrap() = Some(Session {
             email: email.clone(),
             token,
@@ -1190,7 +1272,10 @@ impl CelenganCore {
 
     pub async fn sign_out(&self) -> Result<()> {
         let store = self.store.lock().unwrap();
-        let _ = store.conn.execute("DELETE FROM meta WHERE key IN ('auth_jwt', 'user_email')", []);
+        let _ = store.conn.execute(
+            "DELETE FROM meta WHERE key IN ('auth_jwt', 'user_email', 'auth_cookie')",
+            [],
+        );
         store.clear_all()?;
         drop(store);
         *self.session.lock().unwrap() = None;
@@ -1258,13 +1343,22 @@ impl CelenganCore {
             }
 
             #[derive(serde::Deserialize)]
+            struct Rejection {
+                entity: String,
+                id: Uuid,
+                reason: String,
+                #[serde(default)]
+                retryable: bool,
+            }
+
+            #[derive(serde::Deserialize)]
             struct PushResponse {
                 #[serde(default)]
                 accepted_piggy_bank_ids: Vec<Uuid>,
                 #[serde(default)]
                 accepted_transaction_ids: Vec<Uuid>,
                 #[serde(default)]
-                rejected: Vec<Value>,
+                rejected: Vec<Rejection>,
                 #[serde(default)]
                 conflicts: Vec<Value>,
                 #[serde(default)]
@@ -1282,21 +1376,32 @@ impl CelenganCore {
             pushed = (accepted_banks.len() + accepted_txs.len()) as u32;
             // Keep the pull cursor at the last applied sequence: jumping to the server's current
             // seq here would skip rows written by other devices between our last pull and this push.
-            rejected = parsed
-                .rejected
-                .iter()
-                .filter_map(|r| r.get("reason").and_then(|v| v.as_str()).map(str::to_string))
-                .collect();
+            let mut permanent_keys: Vec<String> = Vec::new();
+            let mut retryable_keys: Vec<String> = Vec::new();
+            for item in &parsed.rejected {
+                let prefix = if item.entity == "transaction" { "tx" } else { "pb" };
+                let key = format!("{prefix}:{}", item.id);
+                if item.retryable {
+                    retryable_keys.push(key);
+                } else {
+                    permanent_keys.push(key);
+                }
+                rejected.push(item.reason.clone());
+            }
             conflicts = parsed
                 .conflicts
                 .iter()
                 .filter_map(|r| r.get("reason").and_then(|v| v.as_str()).map(str::to_string))
                 .collect();
 
-            self.store
-                .lock()
-                .unwrap()
-                .clear_outbox(&accepted_banks, &accepted_txs)?;
+            {
+                let store = self.store.lock().unwrap();
+                store.clear_outbox(&accepted_banks, &accepted_txs)?;
+                let parked = store.settle_rejections(&permanent_keys, &retryable_keys)?;
+                for key in parked {
+                    rejected.push(format!("{key}: dibatalkan setelah {MAX_REJECT_ATTEMPTS} percobaan"));
+                }
+            }
         }
 
         let mut pulled = 0u32;
@@ -1440,7 +1545,39 @@ impl CelenganCore {
             return None;
         }
         let parsed: Value = response.json().await.ok()?;
-        parsed.get("token").and_then(|v| v.as_str()).map(str::to_string)
+        let token = parsed
+            .get("token")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)?;
+        // The refresh may have rotated the session cookie; keep the saved copy in step.
+        self.remember_cookies();
+        Some(token)
+    }
+
+    /// Persists the auth cookies so a restart can refresh the JWT without a new password sign-in.
+    fn remember_cookies(&self) {
+        let Ok(url) = reqwest::Url::parse(self.auth_url.trim_end_matches('/')) else {
+            return;
+        };
+        let Some(host) = url.host_str() else {
+            return;
+        };
+        let Some(header) = self.cookies.cookies(&url) else {
+            return;
+        };
+        let Ok(raw) = header.to_str() else {
+            return;
+        };
+        let saved = raw
+            .split("; ")
+            .filter(|pair| pair.contains('='))
+            .map(|pair| format!("{pair}; Domain={host}; Path=/"))
+            .collect::<Vec<_>>()
+            .join("||");
+        if saved.is_empty() {
+            return;
+        }
+        let _ = self.store.lock().unwrap().set_meta("auth_cookie", &saved);
     }
 
     async fn dev_token(&self, email: &str) -> Result<String> {
@@ -1663,5 +1800,131 @@ mod tests {
         assert_eq!(final_row.name, "server baru");
         assert!(!final_row.pending_sync);
         let _ = bank;
+    }
+
+    #[test]
+    fn permanent_rejection_drops_the_queued_mutation() {
+        let core = temp_core();
+        let bank = core
+            .create_bank("Palsu".into(), 1_000_000, 0, "IDR".into(), 0, PlanKind::None)
+            .expect("create");
+        assert_eq!(core.pending_count(), 1);
+
+        let parked = core
+            .store
+            .lock()
+            .unwrap()
+            .settle_rejections(&[format!("pb:{}", bank.id)], &[])
+            .expect("settle");
+
+        assert!(parked.is_empty());
+        assert_eq!(core.pending_count(), 0, "a permanent rejection must not be retried");
+        let after = core.banks().expect("banks").into_iter().next().expect("one");
+        assert!(!after.pending_sync);
+    }
+
+    #[test]
+    fn retryable_rejection_is_retried_then_given_up() {
+        let core = temp_core();
+        let bank = core
+            .create_bank("Kuota".into(), 1_000_000, 0, "IDR".into(), 0, PlanKind::None)
+            .expect("create");
+        let key = format!("pb:{}", bank.id);
+
+        for _ in 1..MAX_REJECT_ATTEMPTS {
+            let parked = core
+                .store
+                .lock()
+                .unwrap()
+                .settle_rejections(&[], &[key.clone()])
+                .expect("settle");
+            assert!(parked.is_empty());
+            assert_eq!(core.pending_count(), 1, "retryable rejection keeps the row queued");
+        }
+
+        let parked = core
+            .store
+            .lock()
+            .unwrap()
+            .settle_rejections(&[], &[key.clone()])
+            .expect("settle");
+        assert_eq!(parked, vec![key]);
+        assert_eq!(core.pending_count(), 0, "attempt cap stops the loop");
+    }
+
+    fn temp_core_with_auth(auth_url: &str) -> Arc<CelenganCore> {
+        let dir = std::env::temp_dir().join(format!("celengan-core-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        CelenganCore::new(
+            dir.join("local.db").to_string_lossy().to_string(),
+            "http://127.0.0.1:9".to_string(),
+            auth_url.to_string(),
+            String::new(),
+            dir.join("images").to_string_lossy().to_string(),
+        )
+        .expect("core")
+    }
+
+    #[test]
+    fn saved_session_cookie_is_replayed_after_a_restart() {
+        let auth = "https://auth.example.test";
+        let url = reqwest::Url::parse(auth).expect("url");
+        let core = temp_core_with_auth(auth);
+        let path = core
+            .store
+            .lock()
+            .unwrap()
+            .conn
+            .path()
+            .expect("path")
+            .to_string();
+
+        core.cookies
+            .add_cookie_str("better-auth.session_token=abc123; Domain=auth.example.test; Path=/", &url);
+        core.remember_cookies();
+        drop(core);
+
+        let reopened = CelenganCore::new(
+            path,
+            "http://127.0.0.1:9".to_string(),
+            auth.to_string(),
+            String::new(),
+            std::env::temp_dir().to_string_lossy().to_string(),
+        )
+        .expect("reopen");
+        let header = reopened
+            .cookies
+            .cookies(&url)
+            .expect("cookie replayed from meta");
+        assert_eq!(header.to_str().expect("header"), "better-auth.session_token=abc123");
+    }
+
+    #[test]
+    fn outbox_attempts_column_survives_reopen() {
+        let core = temp_core();
+        let bank = core
+            .create_bank("Ulang".into(), 1_000_000, 0, "IDR".into(), 0, PlanKind::None)
+            .expect("create");
+        let path = core
+            .store
+            .lock()
+            .unwrap()
+            .conn
+            .path()
+            .expect("path")
+            .to_string();
+        core.store
+            .lock()
+            .unwrap()
+            .settle_rejections(&[], &[format!("pb:{}", bank.id)])
+            .expect("settle");
+        drop(core);
+
+        let reopened = Store::open(&path).expect("reopen");
+        let attempts: i64 = reopened
+            .conn
+            .query_row("SELECT attempts FROM outbox", [], |row| row.get(0))
+            .expect("attempts");
+        assert_eq!(attempts, 1);
     }
 }

@@ -226,16 +226,10 @@ pub async fn push(
     let mut conflicts: Vec<SyncRejection> = bank_outcome
         .stale
         .into_iter()
-        .map(|id| SyncRejection {
-            entity: SyncEntityKind::PiggyBank,
-            id,
-            reason: STALE_REASON.to_string(),
-        })
+        .map(|id| SyncRejection::permanent(SyncEntityKind::PiggyBank, id, STALE_REASON))
         .collect();
-    conflicts.extend(tx_outcome.stale.into_iter().map(|id| SyncRejection {
-        entity: SyncEntityKind::Transaction,
-        id,
-        reason: STALE_REASON.to_string(),
+    conflicts.extend(tx_outcome.stale.into_iter().map(|id| {
+        SyncRejection::permanent(SyncEntityKind::Transaction, id, STALE_REASON)
     }));
 
     let latest_seq = fetch_current_seq(&mut *db_tx).await?;
@@ -417,21 +411,19 @@ async fn apply_piggy_bank_batch(
             continue;
         }
         if let Err(reason) = validate_piggy_bank_mutation(m) {
-            outcome.rejected.push(SyncRejection {
-                entity: SyncEntityKind::PiggyBank,
-                id: m.id,
-                reason,
-            });
+            outcome
+                .rejected
+                .push(SyncRejection::permanent(SyncEntityKind::PiggyBank, m.id, reason));
             continue;
         }
 
         let effective_updated_at = m.client_updated_at.min(now_limit);
         match existing.get(&m.id) {
-            Some(row) if row.user_id != user_id => outcome.rejected.push(SyncRejection {
-                entity: SyncEntityKind::PiggyBank,
-                id: m.id,
-                reason: "Piggy bank belongs to another account".to_string(),
-            }),
+            Some(row) if row.user_id != user_id => outcome.rejected.push(SyncRejection::permanent(
+                SyncEntityKind::PiggyBank,
+                m.id,
+                "Piggy bank belongs to another account",
+            )),
             Some(row) => {
                 if effective_updated_at > row.updated_at {
                     writes
@@ -464,11 +456,12 @@ async fn apply_piggy_bank_batch(
             // Only live rows consume the quota; tombstones are always accepted.
             if write.deleted_at.is_none() {
                 if active >= MAX_ACTIVE_PIGGY_BANKS {
-                    outcome.rejected.push(SyncRejection {
-                        entity: SyncEntityKind::PiggyBank,
-                        id: write.id,
-                        reason: format!("Active piggy bank limit ({MAX_ACTIVE_PIGGY_BANKS}) reached"),
-                    });
+                    // Freeing a slot on another device makes this same insert acceptable later.
+                    outcome.rejected.push(SyncRejection::retryable(
+                        SyncEntityKind::PiggyBank,
+                        write.id,
+                        format!("Active piggy bank limit ({MAX_ACTIVE_PIGGY_BANKS}) reached"),
+                    ));
                     continue;
                 }
                 active += 1;
@@ -625,19 +618,18 @@ async fn apply_transaction_batch(
             continue;
         }
         if let Err(reason) = validate_transaction_mutation(m) {
-            outcome.rejected.push(SyncRejection {
-                entity: SyncEntityKind::Transaction,
-                id: m.id,
-                reason,
-            });
+            outcome
+                .rejected
+                .push(SyncRejection::permanent(SyncEntityKind::Transaction, m.id, reason));
             continue;
         }
         if !owned.contains(&m.piggy_bank_id) {
-            outcome.rejected.push(SyncRejection {
-                entity: SyncEntityKind::Transaction,
-                id: m.id,
-                reason: "Target piggy bank does not exist for this account".to_string(),
-            });
+            // The bank may arrive on a later sync (its own insert can be quota-rejected), so retry.
+            outcome.rejected.push(SyncRejection::retryable(
+                SyncEntityKind::Transaction,
+                m.id,
+                "Target piggy bank does not exist for this account",
+            ));
             continue;
         }
 
@@ -650,11 +642,11 @@ async fn apply_transaction_batch(
             .map(str::to_string);
 
         match existing.get(&m.id) {
-            Some(row) if row.user_id != user_id => outcome.rejected.push(SyncRejection {
-                entity: SyncEntityKind::Transaction,
-                id: m.id,
-                reason: "Transaction belongs to another account".to_string(),
-            }),
+            Some(row) if row.user_id != user_id => outcome.rejected.push(SyncRejection::permanent(
+                SyncEntityKind::Transaction,
+                m.id,
+                "Transaction belongs to another account",
+            )),
             Some(row) => {
                 // Amount and tx_type stay immutable; only note and soft-delete tombstone move via LWW.
                 if let Some(deleted_at) = m.deleted_at.filter(|_| row.deleted_at.is_none()) {

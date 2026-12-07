@@ -167,6 +167,29 @@ pub struct SyncRejection {
     pub entity: SyncEntityKind,
     pub id: Uuid,
     pub reason: String,
+    /// True when pushing the same mutation again may succeed (e.g. a quota that can free up).
+    #[serde(default)]
+    pub retryable: bool,
+}
+
+impl SyncRejection {
+    pub fn permanent(entity: SyncEntityKind, id: Uuid, reason: impl Into<String>) -> Self {
+        Self {
+            entity,
+            id,
+            reason: reason.into(),
+            retryable: false,
+        }
+    }
+
+    pub fn retryable(entity: SyncEntityKind, id: Uuid, reason: impl Into<String>) -> Self {
+        Self {
+            entity,
+            id,
+            reason: reason.into(),
+            retryable: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
