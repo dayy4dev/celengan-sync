@@ -22,6 +22,11 @@ export default defineConfig({
           value: process.env.REALTIME_SEALING_SECRET,
           required: true,
         },
+        // Lets the storage routes accept the backend-issued HS256 token (dev-login sessions).
+        JWT_SECRET: {
+          value: process.env.JWT_SECRET,
+          required: true,
+        },
       },
     },
   },
