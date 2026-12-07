@@ -10,7 +10,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use reqwest::cookie::{CookieStore, Jar};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use shared::{PlanFrequency, SyncPullResponse, TxType};
+use shared::{PlanFrequency, SyncPullResponse, TxType, MAX_SYNC_BATCH_SIZE};
 use uuid::Uuid;
 
 const DEFAULT_API_URL: &str = "https://api-celengan.dappai.web.id";
@@ -667,6 +667,22 @@ fn tx_payload(row: &TxRow) -> Value {
     })
 }
 
+/// Splits the outbox into one push payload. The server refuses a batch above
+/// `MAX_SYNC_BATCH_SIZE` wholesale, so send a prefix and let the next sync carry the rest.
+fn build_push_batch(rows: &[(String, String, String)]) -> (Vec<Value>, Vec<Value>) {
+    let mut banks = Vec::new();
+    let mut txs = Vec::new();
+    for (_, entity, payload) in rows.iter().take(MAX_SYNC_BATCH_SIZE) {
+        let value: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
+        if entity == "piggy_bank" {
+            banks.push(value);
+        } else {
+            txs.push(value);
+        }
+    }
+    (banks, txs)
+}
+
 struct Session {
     email: String,
     token: String,
@@ -912,6 +928,21 @@ impl CelenganCore {
                 params![row.updated_at, id],
             )
             .map_err(db_err)?;
+        // The bank tombstone alone leaves its transactions alive on the server, so queue each
+        // tombstone as well; otherwise those rows can never be deleted from another device.
+        let tx_ids = {
+            let mut stmt = store
+                .conn
+                .prepare("SELECT id FROM transactions WHERE piggy_bank_id = ?1 AND deleted_at IS NOT NULL")
+                .map_err(db_err)?;
+            let rows = stmt.query_map([&id], |r| r.get::<_, String>(0)).map_err(db_err)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?
+        };
+        for tx_id in tx_ids {
+            if let Some(tx) = store.find_tx(&tx_id) {
+                store.enqueue(&format!("tx:{tx_id}"), "transaction", tx_payload(&tx))?;
+            }
+        }
         Ok(())
     }
 
@@ -1301,16 +1332,7 @@ impl CelenganCore {
         let (banks_payload, txs_payload, outbox_ids) = {
             let store = self.store.lock().unwrap();
             let rows = store.outbox_rows()?;
-            let mut banks = Vec::new();
-            let mut txs = Vec::new();
-            for (_, entity, payload) in &rows {
-                let value: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
-                if entity == "piggy_bank" {
-                    banks.push(value);
-                } else {
-                    txs.push(value);
-                }
-            }
+            let (banks, txs) = build_push_batch(&rows);
             (banks, txs, rows.len())
         };
 
@@ -1897,6 +1919,51 @@ mod tests {
             .cookies(&url)
             .expect("cookie replayed from meta");
         assert_eq!(header.to_str().expect("header"), "better-auth.session_token=abc123");
+    }
+
+    #[test]
+    fn deleting_a_bank_queues_tombstones_for_its_transactions() {
+        let core = temp_core();
+        let bank = core
+            .create_bank("Mobil".into(), 5_000_000, 0, "IDR".into(), 0, PlanKind::None)
+            .expect("create");
+        let tx = core
+            .add_transaction(bank.id.clone(), TxKind::Deposit, 100_000, None, None)
+            .expect("deposit");
+        core.delete_bank(bank.id.clone()).expect("delete");
+
+        let payload = core
+            .store
+            .lock()
+            .unwrap()
+            .conn
+            .query_row(
+                "SELECT payload_json FROM outbox WHERE id = ?1",
+                [format!("tx:{}", tx.id)],
+                |row| row.get::<_, String>(0),
+            )
+            .expect("queued tombstone");
+        let value: Value = serde_json::from_str(&payload).expect("json");
+        assert!(
+            value.get("deleted_at").map(|v| !v.is_null()).unwrap_or(false),
+            "the transaction tombstone must reach the server"
+        );
+    }
+
+    #[test]
+    fn push_batch_is_capped_like_the_server_batch_limit() {
+        let mut rows = Vec::new();
+        for i in 0..(MAX_SYNC_BATCH_SIZE + 20) {
+            let entity = if i % 2 == 0 { "piggy_bank" } else { "transaction" };
+            rows.push((
+                format!("{entity}:{i}"),
+                entity.to_string(),
+                format!("{{\"id\":\"{i}\"}}"),
+            ));
+        }
+
+        let (banks, txs) = build_push_batch(&rows);
+        assert_eq!(banks.len() + txs.len(), MAX_SYNC_BATCH_SIZE);
     }
 
     #[test]
