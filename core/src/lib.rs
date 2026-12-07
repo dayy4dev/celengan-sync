@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use shared::{PlanFrequency, SyncPullResponse, TxType};
 use uuid::Uuid;
 
-const DEFAULT_API_URL: &str = "http://38.102.126.42:10164";
+const DEFAULT_API_URL: &str = "https://api-celengan.dappai.web.id";
 // Neon Auth rejects requests without an Origin header (MISSING_ORIGIN); the Capacitor build used the same origin.
 const APP_ORIGIN: &str = "http://localhost";
 

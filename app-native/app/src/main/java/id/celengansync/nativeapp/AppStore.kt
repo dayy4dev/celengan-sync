@@ -23,7 +23,7 @@ enum class CardLayout { PHOTO, COMPACT }
 
 class AppStore(private val context: Context) {
     companion object {
-        const val DEFAULT_API = "http://38.102.126.42:10164"
+        const val DEFAULT_API = "https://api-celengan.dappai.web.id"
         const val AUTH_URL =
             "https://ep-odd-breeze-bevzlm2f.neonauth.c-9.us-east-2.aws.neon.tech/neondb/auth"
         const val FUNCTIONS_URL =
